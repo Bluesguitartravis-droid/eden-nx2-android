@@ -608,6 +608,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-mesh-pack.py upstream
 
+      - name: Keys check reloads the keys before the "keys missing" dialog
+        shell: bash
+        run: python3 scripts/apply-nx2-keys-check-retry.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

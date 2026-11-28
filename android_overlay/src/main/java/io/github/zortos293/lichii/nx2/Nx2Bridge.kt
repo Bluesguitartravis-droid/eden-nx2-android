@@ -458,8 +458,10 @@ internal object Nx2Tools {
         .put(tool("last_exit", "How Eden's previous runs ended, as Android recorded it (low " +
             "memory, crash, user closed it, ...), with memory use at the time. tombstone=true adds, for " +
             "the newest native crash, the readable text of Android's crash report (abort message, " +
-            "thread, backtrace).",
+            "thread, backtrace). anr=true adds, for the newest 'not responding' exit, Android's ANR " +
+            "trace (what each of Eden's threads was doing, main thread first).",
             schema(JSONObject().put("count", prop("integer", "How many, default 3"))
+                .put("anr", prop("boolean", "Add the newest ANR trace"))
                 .put("tombstone", prop("boolean", "Add the newest native crash report"))), true))
         .put(tool("read_logcat", "Android's system log lines from Eden's own processes (what " +
             "Android, the driver and libraries logged: abort messages, GPU faults, hwui), newest last. " +
@@ -539,7 +541,8 @@ internal object Nx2Tools {
             "watch" -> watch(context, args.optInt("seconds", 30).coerceIn(5, 50), args.optBoolean("screenshot", true))
             "memory_breakdown" -> text(memoryBreakdown(args.optInt("top", 25).coerceIn(5, 80)))
             "last_exit" -> text(lastExit(context, args.optInt("count", 3).coerceIn(1, 10)) +
-                if (args.optBoolean("tombstone", false)) "\n\n" + tombstone(context) else "")
+                (if (args.optBoolean("tombstone", false)) "\n\n" + tombstone(context) else "") +
+                (if (args.optBoolean("anr", false)) "\n\n" + anrTrace(context) else ""))
             "read_logcat" -> text(readLogcat(args.optString("pattern", ""),
                 args.optInt("max_lines", 200).coerceIn(1, 2000)))
             "recent_frames" -> recentFrames(args.optInt("count", 4).coerceIn(1, 12))
@@ -1436,6 +1439,28 @@ internal object Nx2Tools {
         "Crash report of ${format.format(java.util.Date(info.timestamp))} (${bytes.size} bytes):\n" +
             kept.joinToString("\n")
     }.getOrElse { "Crash report not readable: ${it.javaClass.simpleName}: ${it.message}" }
+
+    /** The newest ANR's trace (plain text kept by Android for the app's own exits, Android 11+):
+     *  the header and the main thread first, then the other threads, cut to ~400 lines. */
+    private fun anrTrace(context: Context): String = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return "Needs Android 11"
+        val manager = context.getSystemService(ActivityManager::class.java)
+        val info = manager.getHistoricalProcessExitReasons(context.packageName, 0, 32)
+            .firstOrNull { it.reason == android.app.ApplicationExitInfo.REASON_ANR }
+            ?: return "No ANR on record"
+        val text = info.traceInputStream?.use { it.readBytes().toString(Charsets.UTF_8) }
+            ?: return "No ANR trace kept for it"
+        val format = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        val lines = text.lines()
+        val main = lines.indexOfFirst { it.startsWith("\"main\"") }
+        val ordered = if (main < 0) lines else {
+            val end = (main + 1 until lines.size).firstOrNull { lines[it].isBlank() } ?: lines.size
+            lines.subList(0, minOf(main, 40)) + lines.subList(main, end) + listOf("") +
+                lines.subList(minOf(main, 40), main) + lines.subList(end, lines.size)
+        }
+        "ANR of ${format.format(java.util.Date(info.timestamp))} (${info.description ?: "no description"}, " +
+            "${lines.size} lines):\n" + ordered.take(400).joinToString("\n")
+    }.getOrElse { "ANR trace not readable: ${it.javaClass.simpleName}: ${it.message}" }
 
     /** logcat lines of Eden's own processes (an app may read its own UID's lines). */
     private fun readLogcat(pattern: String, maxLines: Int): String = runCatching {

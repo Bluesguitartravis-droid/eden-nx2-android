@@ -72,19 +72,20 @@ if anchor not in text:
     sys.exit("apply-nx2-skip-extent: PrepareDraw anchor not found")
 text = text.replace(anchor, helper + anchor, 1)
 
-check = marker + '''        {
-            // NX2 skip extent (scripts/apply-nx2-skip-extent.py)
-            const auto& regs = maxwell3d->regs;
-            const bool depth_hit = regs.zeta_enable != 0 &&
-                                   Nx2SkipExtent(regs.zeta_size.width, regs.zeta_size.height);
-            const bool colour_hit = regs.rt_control.count != 0 &&
-                                    Nx2SkipExtent(regs.rt[0].width, regs.rt[0].height);
-            if (depth_hit || colour_hit) {
-                nx2_skipped_draws.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
+# Match the pass's render area once the draw is configured (the Maxwell registers did not
+# describe Ocarina's shadow maps: build 289 matched 2 draws a frame).
+site = '    TraceRenderState(is_indexed, "configured", texture_cache.GetFramebuffer());\n'
+if text.count(site) != 1:
+    sys.exit("apply-nx2-skip-extent: configured site not found")
+check = '''    if (const Framebuffer* const nx2_fb = texture_cache.GetFramebuffer()) {
+        // NX2 skip extent (scripts/apply-nx2-skip-extent.py)
+        const VkExtent2D area = nx2_fb->RenderArea();
+        if (Nx2SkipExtent(area.width, area.height)) {
+            nx2_skipped_draws.fetch_add(1, std::memory_order_relaxed);
+            return;
         }
-'''
-text = text.replace(marker, check, 1)
+    }
+''' + site
+text = text.replace(site, check, 1)
 raster.write_text(text)
 print("apply-nx2-skip-extent: applied")

@@ -288,6 +288,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-skip-shaders.py upstream
 
+      - name: Live target-size skip for pricing shadows (EDEN_NX2_SKIP_EXTENT, measurement aid)
+        shell: bash
+        run: python3 scripts/apply-nx2-skip-extent.py upstream
+
 
 
 

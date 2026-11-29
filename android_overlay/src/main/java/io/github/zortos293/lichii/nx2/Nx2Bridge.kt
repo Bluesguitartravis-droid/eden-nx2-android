@@ -1023,7 +1023,7 @@ internal object Nx2Tools {
         return null
     }
 
-    private fun gameIntent(context: Context, path: String) =
+    internal fun gameIntent(context: Context, path: String) =
         Intent(context, EmulationActivity::class.java).apply {
             action = Intent.ACTION_VIEW
             data = Uri.parse(path)

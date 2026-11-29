@@ -18,12 +18,10 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import io.github.zortos293.lichii.R
-import io.github.zortos293.lichii.activities.EmulationActivity
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -295,10 +293,8 @@ class Nx2FrontService : Service() {
             else -> null
         }
         val target = if (path != null) {
-            Intent(this, EmulationActivity::class.java).apply {
-                action = Intent.ACTION_VIEW
-                data = Uri.parse(path)
-            }
+            // Same intent as the Lab's launch_game (carries the cached Game for ExeFS folder games).
+            Nx2Tools.gameIntent(this, path)
         } else {
             packageManager.getLaunchIntentForPackage(packageName) ?: return "No launch intent"
         }

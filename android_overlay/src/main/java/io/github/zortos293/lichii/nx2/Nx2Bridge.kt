@@ -1028,7 +1028,24 @@ internal object Nx2Tools {
             action = Intent.ACTION_VIEW
             data = Uri.parse(path)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            // Loose ExeFS games (".../exefs/main") have no file extension the game screen knows, so
+            // it can't open them from the URI ("No game found"). Hand it the cached Game, as the game
+            // list does.
+            if (path.startsWith("/")) cachedGame(context, path)?.let { putExtra("game", it) }
         }
+
+    private fun cachedGame(context: Context, path: String): io.github.zortos293.lichii.model.Game? {
+        val stored = PreferenceManager.getDefaultSharedPreferences(context)
+            .getStringSet(GameHelper.KEY_GAMES, emptySet()) ?: emptySet()
+        for (entry in stored) {
+            val game = runCatching {
+                kotlinx.serialization.json.Json.decodeFromString(
+                    io.github.zortos293.lichii.model.Game.serializer(), entry)
+            }.getOrNull() ?: continue
+            if (game.path == path) return game
+        }
+        return null
+    }
 
     private fun launchGame(context: Context, query: String): String {
         val game = findGame(context, query) ?: return "No game matches \"$query\" (see list_games)"

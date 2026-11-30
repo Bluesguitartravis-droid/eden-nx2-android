@@ -612,6 +612,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-mesh-pack.py upstream
 
+      - name: Use VK_EXT_mesh_shader when the driver has it but Android's loader hides it
+        shell: bash
+        run: python3 scripts/apply-nx2-hidden-mesh-ext.py upstream
+
       - name: Keys check reloads the keys before the "keys missing" dialog
         shell: bash
         run: python3 scripts/apply-nx2-keys-check-retry.py upstream

@@ -47,6 +47,11 @@ jobs:
                  '        git apply --check "$nx2_patch"\n'
                  '        git apply "$nx2_patch"\n'
                  '    done\n'
+                 '    for nx2_script in "$NX2_PATCH_DIR"/*.py; do\n'
+                 '        [ -e "$nx2_script" ] || continue\n'
+                 '        log "NX2 script: $(basename "$nx2_script")"\n'
+                 '        python3 -B "$nx2_script"\n'
+                 '    done\n'
                  '    git rev-parse HEAD > "$WORKDIR/mesa_commit.txt"\n'
                  '    build_android\n')
           assert t.count(old) == 1
@@ -87,6 +92,19 @@ jobs:
           echo "MESA=$mesa" >> "$GITHUB_ENV"
           echo "NX2_TURNIP_BUILD=$NX2_TURNIP_BUILD" >> "$GITHUB_ENV"
           echo "RECIPE_COMMIT=$RECIPE_COMMIT" >> "$GITHUB_ENV"
+
+      - name: Patched Mesa sources for reading (freedreno common, ir3, turnip)
+        if: always()
+        run: |
+          cd recipe/turnip_workdir/mesa
+          tar czf "$GITHUB_WORKSPACE/mesa-freedreno-src.tar.gz" src/freedreno/common src/freedreno/vulkan src/freedreno/ir3 src/freedreno/registers/adreno/*.xml 2>/dev/null || true
+          ls -l "$GITHUB_WORKSPACE/mesa-freedreno-src.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesa-freedreno-src
+          path: mesa-freedreno-src.tar.gz
 
       - uses: actions/upload-artifact@v4
         with:

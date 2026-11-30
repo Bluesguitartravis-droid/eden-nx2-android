@@ -103,7 +103,7 @@ jobs:
         if: always()
         run: |
           cd recipe/turnip_workdir/mesa
-          tar czf "$GITHUB_WORKSPACE/mesa-freedreno-src.tar.gz" src/freedreno/common src/freedreno/vulkan src/freedreno/ir3 src/freedreno/registers/adreno/*.xml 2>/dev/null || true
+          tar czf "$GITHUB_WORKSPACE/mesa-freedreno-src.tar.gz" meson.options meson.build src/vulkan/runtime src/vulkan/util src/freedreno/common src/freedreno/vulkan src/freedreno/ir3 src/freedreno/registers/adreno/*.xml build-android-aarch64/meson-logs/meson-log.txt 2>/dev/null || true
           ls -l "$GITHUB_WORKSPACE/mesa-freedreno-src.tar.gz"
 
       - name: Push the patched freedreno sources to the turnip-mesa-src branch (for reading)

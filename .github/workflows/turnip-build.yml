@@ -55,7 +55,13 @@ jobs:
                  '    git rev-parse HEAD > "$WORKDIR/mesa_commit.txt"\n'
                  '    build_android\n')
           assert t.count(old) == 1
-          p.write_text(t.replace(old, new))
+          t = t.replace(old, new)
+          # Mesa hides extensions Android's list does not name (android-strict, on by default):
+          # VK_EXT_mesh_shader, VK_EXT_memory_budget, ... An emulator wants them.
+          opt = "        -Dandroid-libbacktrace=disabled\n"
+          assert t.count(opt) == 1
+          t = t.replace(opt, "        -Dandroid-libbacktrace=disabled \\\n        -Dandroid-strict=false\n")
+          p.write_text(t)
           PY
 
       - name: Build driver

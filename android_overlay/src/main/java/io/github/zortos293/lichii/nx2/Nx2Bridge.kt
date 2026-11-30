@@ -36,6 +36,7 @@ import io.github.zortos293.lichii.features.settings.model.LongSetting
 import io.github.zortos293.lichii.features.settings.model.ShortSetting
 import io.github.zortos293.lichii.features.settings.model.StringSetting
 import io.github.zortos293.lichii.utils.GameHelper
+import io.github.zortos293.lichii.utils.GpuDriverHelper
 import io.github.zortos293.lichii.utils.NativeConfig
 import io.github.zortos293.lichii.utils.Nx2FlightRecorder
 import org.json.JSONArray
@@ -482,6 +483,20 @@ internal object Nx2Tools {
             "status. The first time, the player has to allow it on the device.",
             schema(JSONObject().put("build", prop("string", "Build number, e.g. 215, or latest")),
                 listOf("build")), false))
+        .put(tool("list_drivers", "The GPU driver zips Eden has stored, which one the global settings " +
+            "select and which one the last game's own settings select (if they do), and the driver " +
+            "installed for the next launch.", schema(JSONObject()), true))
+        .put(tool("install_driver", "Download a Turnip NX2 driver from the eden-nx2-android GitHub " +
+            "releases (turnip-nx2-<n>), store it with Eden's GPU drivers and select it (global settings, and " +
+            "the last game's own settings when they name a driver). No game may be running. It is loaded " +
+            "at the next game launch.",
+            schema(JSONObject().put("build", prop("string", "Driver build number, e.g. 2, or latest")),
+                listOf("build")), false))
+        .put(tool("select_driver", "Select a stored GPU driver by part of its name or file name (see " +
+            "list_drivers), or \"system\" for the device's own driver. Same scope as install_driver. No " +
+            "game may be running.",
+            schema(JSONObject().put("name", prop("string", "Part of the driver's name, or system")),
+                listOf("name")), false))
         .put(tool("update_status", "What the last install_build runs did (downloaded, waiting for the " +
             "player, installed, failed) and when Eden was last updated.", schema(), true))
         .put(tool("notebook_read", "The lab notebook kept on the device between sessions.", schema(), true))
@@ -549,6 +564,9 @@ internal object Nx2Tools {
             "list_marks" -> text(listMarks(context))
             "install_build" -> text(Nx2Updater.install(context, args.optString("build", "latest")))
             "update_status" -> text(Nx2Updater.status(context))
+            "list_drivers" -> text(listDrivers(context))
+            "install_driver" -> text(installDriver(context, args.optString("build", "latest")))
+            "select_driver" -> text(selectDriver(context, args.getString("name")))
             "get_mark" -> getMark(context, args.getString("id"))
             "notebook_read" -> text(notebook(context).let { if (it.isFile) it.readText() else "(empty)" })
             "notebook_append" -> text(notebookAppend(context, args.getString("text")))
@@ -964,6 +982,117 @@ internal object Nx2Tools {
             NativeConfig.unloadPerGameConfig()
             // Without a running game, memory goes back to the global settings.
             if (!isRunning) runCatching { NativeConfig.reloadGlobalConfig() }
+        }
+    }
+
+    // ---- GPU drivers ------------------------------------------------------------------------
+
+    private fun driverName(path: String): String {
+        if (path.isEmpty()) return "system driver"
+        val meta = GpuDriverHelper.getMetadataFromZip(File(path))
+        return (meta.name ?: "unreadable zip") + " (" + File(path).name + ")"
+    }
+
+    /** The driver_path the last game's own settings name, or null when they follow the global one. */
+    private fun gameDriverPath(context: Context): String? {
+        val game = lastGameConfig(context) ?: return null
+        if (!game.custom.isFile || running()) return null
+        NativeConfig.initializePerGameConfig(game.programId, game.fileName)
+        return try {
+            if (StringSetting.DRIVER_PATH.global) null else StringSetting.DRIVER_PATH.getString(false)
+        } finally {
+            NativeConfig.unloadPerGameConfig()
+            runCatching { NativeConfig.reloadGlobalConfig() }
+        }
+    }
+
+    private fun listDrivers(context: Context): String {
+        val out = StringBuilder()
+        val drivers = GpuDriverHelper.getDrivers()
+        out.append("stored drivers (").append(drivers.size).append("):\n")
+        for ((path, meta) in drivers) {
+            out.append("  ").append(meta.name).append(" | ").append(meta.version ?: "?").append(" | ")
+                .append(meta.description ?: "").append(" | ").append(File(path).name).append("\n")
+        }
+        if (running()) {
+            out.append("selected (settings in effect for the running game): ")
+                .append(driverName(StringSetting.DRIVER_PATH.getString(false))).append("\n")
+        } else {
+            runCatching { NativeConfig.reloadGlobalConfig() }
+            out.append("selected, global settings: ")
+                .append(driverName(StringSetting.DRIVER_PATH.getString(true))).append("\n")
+            val own = gameDriverPath(context)
+            out.append("selected, last game's own settings: ")
+                .append(if (own == null) "follows the global one" else driverName(own)).append("\n")
+        }
+        val installed = runCatching { GpuDriverHelper.installedCustomDriverData.name }.getOrNull()
+        out.append("installed for the next launch: ").append(installed ?: "system driver")
+            .append(" (a launch installs the selected one first when it differs)\n")
+        return out.toString()
+    }
+
+    /** Selects [path] ("" = system driver) globally and in the last game's own settings when those
+     *  name a driver themselves. */
+    private fun selectDriverPath(context: Context, path: String): String {
+        if (running()) return "Not changed: a game is running. exit_game first."
+        runCatching { NativeConfig.reloadGlobalConfig() }
+        val before = StringSetting.DRIVER_PATH.getString(true)
+        NativeConfig.setString(StringSetting.DRIVER_PATH.key, path)
+        NativeConfig.saveGlobalConfig()
+        val out = StringBuilder("global settings: ${driverName(before)} -> ${driverName(path)}")
+        val game = lastGameConfig(context)
+        if (game != null && game.custom.isFile) {
+            NativeConfig.initializePerGameConfig(game.programId, game.fileName)
+            try {
+                if (StringSetting.DRIVER_PATH.global) {
+                    out.append("; ${game.custom.name} follows the global one")
+                } else {
+                    val own = StringSetting.DRIVER_PATH.getString(false)
+                    NativeConfig.setString(StringSetting.DRIVER_PATH.key, path)
+                    NativeConfig.savePerGameConfig()
+                    out.append("; ${game.custom.name}: ${driverName(own)} -> ${driverName(path)}")
+                }
+            } finally {
+                NativeConfig.unloadPerGameConfig()
+                runCatching { NativeConfig.reloadGlobalConfig() }
+            }
+        }
+        out.append(". Loaded at the next game launch (shader caches are kept).")
+        return out.toString()
+    }
+
+    private fun installDriver(context: Context, build: String): String {
+        if (running()) return "Not installed: a game is running. exit_game first."
+        runCatching { GpuDriverHelper.initializeDirectories() }
+        val zip = try {
+            Nx2Updater.downloadDriver(build, File(GpuDriverHelper.driverStoragePath))
+        } catch (e: Exception) {
+            return "Not installed: ${e.message}"
+        }
+        val meta = GpuDriverHelper.getMetadataFromZip(zip)
+        if (meta.name == null) {
+            zip.delete()
+            return "Not installed: ${zip.name} has no readable meta.json"
+        }
+        if (meta.minApi > Build.VERSION.SDK_INT) {
+            zip.delete()
+            return "Not installed: ${meta.name} needs Android API ${meta.minApi}"
+        }
+        return "Stored ${meta.name} (${zip.length() / 1024} KiB, ${meta.description ?: ""}). " +
+            selectDriverPath(context, zip.path)
+    }
+
+    private fun selectDriver(context: Context, name: String): String {
+        val q = name.trim().lowercase(Locale.US)
+        if (q == "system" || q == "default") return selectDriverPath(context, "")
+        val matches = GpuDriverHelper.getDrivers().filter { (path, meta) ->
+            (meta.name ?: "").lowercase(Locale.US).contains(q) || File(path).name.lowercase(Locale.US).contains(q)
+        }
+        return when (matches.size) {
+            0 -> "No stored driver matches \"$name\" (see list_drivers)"
+            1 -> selectDriverPath(context, matches[0].first)
+            else -> "\"$name\" matches ${matches.size} drivers: " +
+                matches.joinToString { it.second.name ?: File(it.first).name } + ". Be more specific."
         }
     }
 

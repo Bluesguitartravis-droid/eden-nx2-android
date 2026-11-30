@@ -76,12 +76,53 @@ internal object Nx2Updater {
     }
 
     /** The newest test release's tag, e.g. lichii-test-215. */
-    private fun latestTag(): String {
-        val releases = JSONArray(getJson("https://api.github.com/repos/$REPO/releases?per_page=30"))
+    private fun latestTag(prefix: String = TAG_PREFIX): String {
+        val releases = JSONArray(getJson("https://api.github.com/repos/$REPO/releases?per_page=60"))
         return (0 until releases.length()).map { releases.getJSONObject(it).optString("tag_name") }
-            .filter { it.startsWith(TAG_PREFIX) }
-            .maxByOrNull { it.removePrefix(TAG_PREFIX).toIntOrNull() ?: -1 }
-            ?: throw IllegalStateException("No $TAG_PREFIX release found")
+            .filter { it.startsWith(prefix) }
+            .maxByOrNull { it.removePrefix(prefix).toIntOrNull() ?: -1 }
+            ?: throw IllegalStateException("No $prefix release found")
+    }
+
+    private const val DRIVER_TAG_PREFIX = "turnip-nx2-"
+
+    /** Downloads the zip of a Turnip NX2 driver release (turnip-nx2-<n>) into [dir] and returns it.
+     *  Throws with the reason when it can't. */
+    fun downloadDriver(build: String, dir: File): File {
+        val wanted = build.trim().removePrefix(DRIVER_TAG_PREFIX)
+        val tag = when {
+            wanted.isEmpty() || wanted == "latest" -> latestTag(DRIVER_TAG_PREFIX)
+            wanted.all { it.isDigit() } -> DRIVER_TAG_PREFIX + wanted
+            else -> throw IllegalArgumentException("build must be a number (e.g. 2) or latest")
+        }
+        val release = JSONObject(getJson("https://api.github.com/repos/$REPO/releases/tags/$tag"))
+        val assets = release.getJSONArray("assets")
+        val asset = (0 until assets.length()).map { assets.getJSONObject(it) }
+            .firstOrNull { it.optString("name").endsWith(".zip") }
+            ?: throw IllegalStateException("$tag has no zip attached")
+        val name = asset.getString("name").substringAfterLast('/').substringAfterLast('\\')
+        dir.mkdirs()
+        val part = File(dir, "$name.part")
+        val connection = get(asset.getString("browser_download_url"))
+        connection.setRequestProperty("Accept", "application/octet-stream")
+        try {
+            if (connection.responseCode != 200) {
+                throw IllegalStateException("Download of $tag failed: HTTP ${connection.responseCode}")
+            }
+            connection.inputStream.use { input -> part.outputStream().use { input.copyTo(it, 1 shl 16) } }
+        } finally {
+            connection.disconnect()
+        }
+        val expected = asset.optLong("size", -1L)
+        if (expected > 0 && part.length() != expected) {
+            val got = part.length()
+            part.delete()
+            throw IllegalStateException("Download of $tag was cut short ($got of $expected bytes)")
+        }
+        val zip = File(dir, name)
+        if (zip.exists()) zip.delete()
+        if (!part.renameTo(zip)) throw IllegalStateException("Could not store ${zip.path}")
+        return zip
     }
 
     /** Downloads the build's APK from this repository's release and starts the install. */

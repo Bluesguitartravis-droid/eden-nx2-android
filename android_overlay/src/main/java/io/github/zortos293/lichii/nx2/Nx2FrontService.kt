@@ -70,6 +70,7 @@ class Nx2FrontService : Service() {
         } catch (error: Exception) {
             Log.w(TAG, "Claude connection could not stay in the foreground", error)
         }
+        Nx2LabBadge.show(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -82,12 +83,14 @@ class Nx2FrontService : Service() {
             if (secret.isEmpty()) secret = prefs.getString(KEY_SECRET, "") ?: ""
         }
         startServer()
+        Nx2LabBadge.show(this)
         if (intent?.getBooleanExtra(EXTRA_RESTART_TUNNEL, false) == true) Nx2Tunnel.stop()
         Nx2Tunnel.start(this, token, Nx2Bridge.PORT)
         return START_REDELIVER_INTENT
     }
 
     override fun onDestroy() {
+        Nx2LabBadge.hide(this)
         Nx2Tunnel.stop()
         runCatching { server?.close() }
         server = null
@@ -299,6 +302,7 @@ class Nx2FrontService : Service() {
             packageManager.getLaunchIntentForPackage(packageName) ?: return "No launch intent"
         }
         target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        Nx2LabBadge.show(this)
         runCatching { Nx2BackgroundStart.startActivity(this, target) }
         postStartNotification(target)
         val started = waitForBackend(25_000)

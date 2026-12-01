@@ -148,6 +148,30 @@ object Nx2Bridge {
     fun initialize(application: Application) {
         app = application
         if (isEnabled()) start()
+        launchPendingGame(application)
+    }
+
+    internal fun pendingLaunchFile(context: Context) = File(File(context.filesDir, "nx2-lab"), "pending_launch.txt")
+
+    /** After restart_app with relaunch_game: start the remembered game once Eden is up. */
+    private fun launchPendingGame(application: Application) {
+        val file = pendingLaunchFile(application)
+        if (!file.exists()) return
+        val fresh = System.currentTimeMillis() - file.lastModified() < 120_000
+        val path = runCatching { file.readText().trim() }.getOrDefault("")
+        file.delete()
+        if (!fresh || path.isEmpty()) return
+        Thread({
+            Thread.sleep(4000)
+            runCatching {
+                Nx2BackgroundStart.startActivity(application, Nx2Tools.gameIntent(application, path))
+                Nx2Tools.keepGameInFront(application)
+                io.github.zortos293.lichii.utils.Log.info("[NX2_LIFECYCLE] Lab: restart_app relaunched the last game")
+            }.onFailure {
+                runCatching { io.github.zortos293.lichii.utils.Log.warning(
+                    "[NX2_LIFECYCLE] Lab: relaunch after restart failed: ${it.message}") }
+            }
+        }, "NX2-Relaunch").apply { isDaemon = true }.start()
     }
 
     fun isEnabled(): Boolean = prefs().getBoolean(KEY_ENABLED, false)
@@ -735,7 +759,9 @@ internal object Nx2Tools {
         out.append("game_screen=").append(if (Nx2Bridge.gameScreenResumed) "in front" else "not in front")
             .append(" [").append(Nx2Bridge.gameScreenHistory()).append("]\n")
         out.append("front_apps_30s=").append(Nx2Bridge.recentForegroundApps(context)).append('\n')
-        out.append("start_from_background=").append(Nx2BackgroundStart.describe(context)).append('\n')
+        out.append("start_from_background=").append(Nx2BackgroundStart.describe(context))
+            .append(if (Nx2LabBadge.keepAwake(context)) "; screen kept on by the Lab badge"
+                else "; screen may sleep (Keep the screen on for Claude is off)").append('\n')
         val gameConfig = lastGameConfig(context)
         out.append("game_settings=").append(when {
             gameConfig == null -> "-"
@@ -1211,10 +1237,17 @@ internal object Nx2Tools {
 
     private fun restartApp(context: Context, relaunch: Boolean): String {
         val path = Nx2Bridge.lastGamePath()
-        val target = if (relaunch && path != null) gameIntent(context, path)
-        else context.packageManager.getLaunchIntentForPackage(context.packageName)
+        // Eden comes back at its game list; the new process then starts the game itself
+        // (Nx2Bridge.launchPendingGame), which works like launch_game.
+        val target = context.packageManager.getLaunchIntentForPackage(context.packageName)
             ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             ?: return "No launch intent"
+        val pending = Nx2Bridge.pendingLaunchFile(context)
+        if (relaunch && path != null) {
+            runCatching { pending.parentFile?.mkdirs(); pending.writeText(path) }
+        } else {
+            pending.delete()
+        }
         // Stop the game the normal way first (saves and caches are flushed), then restart.
         if (running()) {
             runCatching { NativeLibrary.stopEmulation() }

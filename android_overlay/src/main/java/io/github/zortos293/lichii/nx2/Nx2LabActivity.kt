@@ -123,6 +123,18 @@ class Nx2LabActivity : Activity() {
             }
         }
         column.addView(backgroundButton)
+        column.addView(Switch(this).apply {
+            text = "Keep the screen on for Claude (a small C in the corner; lets Claude run tests while you're away)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            isChecked = Nx2LabBadge.keepAwake(this@Nx2LabActivity)
+            setOnCheckedChangeListener { _, on ->
+                Nx2LabBadge.setKeepAwake(this@Nx2LabActivity, on)
+                // The badge lives in the Claude connection's process: have it pick the change up.
+                if (Nx2Bridge.isEnabled()) Nx2FrontService.start(this@Nx2LabActivity,
+                    Nx2Bridge.ngrokToken(), Nx2Bridge.secret(), false)
+            }
+            setPadding(0, dp(4), 0, dp(8))
+        })
 
         column.addView(text("3. Add it to Claude (once)", 18f, true))
         column.addView(text("Open claude.ai in your browser (the connector setting may not be in " +

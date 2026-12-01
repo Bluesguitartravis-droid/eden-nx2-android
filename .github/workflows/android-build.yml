@@ -624,6 +624,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-power-log.py upstream
 
+      - name: Frame generation motion search stops at a coarser pyramid level (EDEN_NX2_FG_FLOW_LEVEL)
+        shell: bash
+        run: python3 scripts/apply-nx2-fg-flow-level.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

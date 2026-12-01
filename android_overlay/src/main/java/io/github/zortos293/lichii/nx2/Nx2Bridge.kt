@@ -1237,25 +1237,34 @@ internal object Nx2Tools {
 
     private fun restartApp(context: Context, relaunch: Boolean): String {
         val path = Nx2Bridge.lastGamePath()
-        // Eden comes back at its game list; the new process then starts the game itself
-        // (Nx2Bridge.launchPendingGame), which works like launch_game.
-        val target = context.packageManager.getLaunchIntentForPackage(context.packageName)
-            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            ?: return "No launch intent"
-        val pending = Nx2Bridge.pendingLaunchFile(context)
-        if (relaunch && path != null) {
-            runCatching { pending.parentFile?.mkdirs(); pending.writeText(path) }
-        } else {
-            pending.delete()
-        }
+        Nx2Bridge.pendingLaunchFile(context).delete()
         // Stop the game the normal way first (saves and caches are flushed), then restart.
         if (running()) {
             runCatching { NativeLibrary.stopEmulation() }
             val deadline = System.currentTimeMillis() + 8000
             while (running() && System.currentTimeMillis() < deadline) Thread.sleep(100)
         }
-        Nx2RestartActivity.restart(context, target, Process.myPid())
-        return "Restarting Eden" + (if (relaunch && path != null) " and the last game" else "") +
+        val withGame = relaunch && path != null
+        val handedOver = runCatching {
+            context.startService(Intent(context, Nx2FrontService::class.java)
+                .setAction(Nx2FrontService.ACTION_RESTART_EDEN)
+                .putExtra(Nx2FrontService.EXTRA_PID, Process.myPid())
+                .putExtra(Nx2FrontService.EXTRA_WITH_GAME, withGame))
+        }.isSuccess
+        if (handedOver) {
+            // The Claude connection's process starts Eden again once this process is gone.
+            Thread({
+                Thread.sleep(700)
+                Process.killProcess(Process.myPid())
+            }, "NX2-Restart").apply { isDaemon = true }.start()
+        } else {
+            val target = context.packageManager.getLaunchIntentForPackage(context.packageName)
+                ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ?: return "No launch intent"
+            if (withGame) runCatching { Nx2Bridge.pendingLaunchFile(context).apply { parentFile?.mkdirs() }.writeText(path!!) }
+            Nx2RestartActivity.restart(context, target, Process.myPid())
+        }
+        return "Restarting Eden" + (if (withGame) " and the last game" else "") +
             ". The connector is back in about 10 s; the game needs longer to boot."
     }
 

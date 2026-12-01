@@ -76,6 +76,21 @@ class Nx2FrontService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Starts handed over by Eden's main process (Nx2BackgroundStart): this process owns the
         // visible Lab badge, which is what Android checks before a start from the background.
+        if (intent?.action == ACTION_RESTART_EDEN) {
+            // restart_app: Eden's main process ends itself; start it again from here once it is
+            // gone (a start while Eden's old process sits in the background is dropped by Android).
+            val pid = intent.getIntExtra(EXTRA_PID, -1)
+            val withGame = intent.getBooleanExtra(EXTRA_WITH_GAME, false)
+            pool.execute {
+                val deadline = System.currentTimeMillis() + 10_000
+                while (pid > 0 && File("/proc/$pid").exists() && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(100)
+                }
+                Thread.sleep(300)
+                Log.i(TAG, "restart_app from the Lab process: " + startEden(withGame, null))
+            }
+            if (token.isNotEmpty() && secret.isNotEmpty()) return START_REDELIVER_INTENT
+        }
         if (intent?.action == ACTION_START_SCREEN || intent?.action == ACTION_BRING_TO_FRONT) {
             Nx2LabBadge.show(this)
             val bring = intent.action == ACTION_BRING_TO_FRONT
@@ -372,6 +387,9 @@ class Nx2FrontService : Service() {
         const val ACTION_START_SCREEN = "io.github.zortos293.lichii.nx2.START_SCREEN"
         const val ACTION_BRING_TO_FRONT = "io.github.zortos293.lichii.nx2.BRING_TO_FRONT"
         const val EXTRA_SCREEN = "nx2_screen"
+        const val ACTION_RESTART_EDEN = "io.github.zortos293.lichii.nx2.RESTART_EDEN"
+        const val EXTRA_PID = "nx2_pid"
+        const val EXTRA_WITH_GAME = "nx2_with_game"
         private const val EXTRA_SECRET = "nx2_secret"
         private const val EXTRA_RESTART_TUNNEL = "nx2_restart_tunnel"
         private val PROTOCOLS = listOf("2025-06-18", "2025-03-26", "2024-11-05")

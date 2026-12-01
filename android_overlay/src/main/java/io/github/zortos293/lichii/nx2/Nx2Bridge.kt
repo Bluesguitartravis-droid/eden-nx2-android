@@ -1208,6 +1208,16 @@ internal object Nx2Tools {
         Nx2BackgroundStart.startActivity(context, gameIntent(context, game.getString("path")))
         Nx2Bridge.rememberGame(game.getString("path"))
         keepGameInFront(context)
+        // Android sometimes drops a start while Eden sits in the background; then restart Eden
+        // from the Claude connection's process with this game (that start goes through).
+        Thread({
+            Thread.sleep(8000)
+            if (!running() && !Nx2Bridge.gameScreenResumed) {
+                runCatching { io.github.zortos293.lichii.utils.Log.warning(
+                    "[NX2_LIFECYCLE] Lab: launch did not open the game screen; restarting Eden with the game") }
+                restartApp(context, true)
+            }
+        }, "NX2-LaunchCheck").apply { isDaemon = true }.start()
         return "Launching ${game.optString("title")}" +
             (if (Nx2BackgroundStart.allowed(context)) "" else " (start_from_background: " +
                 Nx2BackgroundStart.describe(context) + ")")

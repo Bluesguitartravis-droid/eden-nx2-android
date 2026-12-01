@@ -735,6 +735,7 @@ internal object Nx2Tools {
         out.append("game_screen=").append(if (Nx2Bridge.gameScreenResumed) "in front" else "not in front")
             .append(" [").append(Nx2Bridge.gameScreenHistory()).append("]\n")
         out.append("front_apps_30s=").append(Nx2Bridge.recentForegroundApps(context)).append('\n')
+        out.append("start_from_background=").append(Nx2BackgroundStart.describe(context)).append('\n')
         val gameConfig = lastGameConfig(context)
         out.append("game_settings=").append(when {
             gameConfig == null -> "-"
@@ -1178,10 +1179,12 @@ internal object Nx2Tools {
 
     private fun launchGame(context: Context, query: String): String {
         val game = findGame(context, query) ?: return "No game matches \"$query\" (see list_games)"
-        context.startActivity(gameIntent(context, game.getString("path")))
+        Nx2BackgroundStart.startActivity(context, gameIntent(context, game.getString("path")))
         Nx2Bridge.rememberGame(game.getString("path"))
         keepGameInFront(context)
-        return "Launching ${game.optString("title")}"
+        return "Launching ${game.optString("title")}" +
+            (if (Nx2BackgroundStart.allowed(context)) "" else " (start_from_background: " +
+                Nx2BackgroundStart.describe(context) + ")")
     }
 
     /** After a launch: if the game screen is not in front 3, 6, 10 and 15 s later, bring Eden's
@@ -1204,14 +1207,7 @@ internal object Nx2Tools {
     }
 
     /** Brings Eden's task that holds the game screen to the front. */
-    internal fun bringGameToFront(context: Context): String = runCatching {
-        val manager = context.getSystemService(ActivityManager::class.java) ?: return "no ActivityManager"
-        val task = manager.appTasks.firstOrNull {
-            it.taskInfo.topActivity?.className?.endsWith("EmulationActivity") == true
-        } ?: manager.appTasks.firstOrNull() ?: return "no task"
-        task.moveToFront()
-        "moved " + (task.taskInfo.topActivity?.shortClassName ?: "?")
-    }.getOrElse { "failed: ${it.javaClass.simpleName}: ${it.message}" }
+    internal fun bringGameToFront(context: Context): String = Nx2BackgroundStart.bringToFront(context)
 
     private fun restartApp(context: Context, relaunch: Boolean): String {
         val path = Nx2Bridge.lastGamePath()

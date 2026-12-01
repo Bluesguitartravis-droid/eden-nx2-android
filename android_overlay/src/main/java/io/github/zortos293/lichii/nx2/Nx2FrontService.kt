@@ -299,7 +299,7 @@ class Nx2FrontService : Service() {
             packageManager.getLaunchIntentForPackage(packageName) ?: return "No launch intent"
         }
         target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { startActivity(target) }
+        runCatching { Nx2BackgroundStart.startActivity(this, target) }
         postStartNotification(target)
         val started = waitForBackend(25_000)
         if (started) cancelStartNotification()

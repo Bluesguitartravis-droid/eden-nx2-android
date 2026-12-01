@@ -30,6 +30,7 @@ class Nx2LabActivity : Activity() {
     private lateinit var address: TextView
     private lateinit var copy: Button
     private lateinit var markButton: Button
+    private lateinit var backgroundButton: Button
     private var waitingForKey = false
     private val refresher = object : Runnable {
         override fun run() {
@@ -113,6 +114,15 @@ class Nx2LabActivity : Activity() {
             setOnClickListener { chooseMarkKey() }
         }
         column.addView(markButton)
+        backgroundButton = Button(this).apply {
+            setOnClickListener {
+                runCatching {
+                    startActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")))
+                }
+            }
+        }
+        column.addView(backgroundButton)
 
         column.addView(text("3. Add it to Claude (once)", 18f, true))
         column.addView(text("Open claude.ai in your browser (the connector setting may not be in " +
@@ -195,6 +205,9 @@ class Nx2LabActivity : Activity() {
             else "Mark button: " + android.view.KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_") +
                 " (tap to remove)"
         }
+        backgroundButton.text = if (Nx2BackgroundStart.allowed(this))
+            "Claude can start Eden and games from the background ✓"
+        else "Let Claude start Eden and games when Eden isn't on screen (Display over other apps)…"
         val on = Nx2Bridge.isEnabled()
         val url = Nx2Bridge.connectorUrl()
         status.text = when {

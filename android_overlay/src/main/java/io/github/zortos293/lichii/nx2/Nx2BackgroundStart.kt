@@ -45,9 +45,10 @@ internal object Nx2BackgroundStart {
         main.post {
             runCatching {
                 val v = View(app)
+                @Suppress("DEPRECATION")
                 val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                @Suppress("DEPRECATION") else WindowManager.LayoutParams.TYPE_PHONE
+                else WindowManager.LayoutParams.TYPE_PHONE
                 val params = WindowManager.LayoutParams(1, 1, type,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                         WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or

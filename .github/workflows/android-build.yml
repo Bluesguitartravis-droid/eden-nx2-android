@@ -620,6 +620,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-keys-check-retry.py upstream
 
+      - name: NX2_POWER log line (bus clocks, battery, GPU power level)
+        shell: bash
+        run: python3 scripts/apply-nx2-power-log.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

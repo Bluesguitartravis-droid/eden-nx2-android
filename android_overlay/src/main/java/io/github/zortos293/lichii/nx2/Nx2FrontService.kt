@@ -74,6 +74,22 @@ class Nx2FrontService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Starts handed over by Eden's main process (Nx2BackgroundStart): this process owns the
+        // visible Lab badge, which is what Android checks before a start from the background.
+        if (intent?.action == ACTION_START_SCREEN || intent?.action == ACTION_BRING_TO_FRONT) {
+            Nx2LabBadge.show(this)
+            val bring = intent.action == ACTION_BRING_TO_FRONT
+            @Suppress("DEPRECATION")
+            val target = intent.getParcelableExtra<Intent>(EXTRA_SCREEN)
+            android.os.Handler(mainLooper).postDelayed({
+                val result = runCatching {
+                    if (bring) Nx2BackgroundStart.bringToFront(this)
+                    else { target?.let { startActivity(it) }; "started" }
+                }.getOrElse { "failed: ${it.message}" }
+                Log.i(TAG, "Lab start from the badge process (${intent.action}): $result")
+            }, 200)
+            if (token.isNotEmpty() && secret.isNotEmpty()) return START_REDELIVER_INTENT
+        }
         intent?.getStringExtra(EXTRA_TOKEN)?.let { token = it }
         intent?.getStringExtra(EXTRA_SECRET)?.let { secret = it }
         if (token.isEmpty() || secret.isEmpty()) {
@@ -353,6 +369,9 @@ class Nx2FrontService : Service() {
         private const val KEY_TOKEN = "ngrok_token"
         private const val KEY_SECRET = "secret"
         private const val EXTRA_TOKEN = "nx2_token"
+        const val ACTION_START_SCREEN = "io.github.zortos293.lichii.nx2.START_SCREEN"
+        const val ACTION_BRING_TO_FRONT = "io.github.zortos293.lichii.nx2.BRING_TO_FRONT"
+        const val EXTRA_SCREEN = "nx2_screen"
         private const val EXTRA_SECRET = "nx2_secret"
         private const val EXTRA_RESTART_TUNNEL = "nx2_restart_tunnel"
         private val PROTOCOLS = listOf("2025-06-18", "2025-03-26", "2024-11-05")

@@ -70,12 +70,35 @@ internal object Nx2BackgroundStart {
         }
     }
 
+    private fun inLabProcess(): Boolean {
+        val name = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) android.app.Application.getProcessName()
+        else runCatching { java.io.File("/proc/self/cmdline").readText().trimEnd('\u0000') }.getOrDefault("")
+        return name.endsWith(Nx2FrontService.PROCESS_SUFFIX)
+    }
+
+    /** Hands the start to the Claude connection's process, which owns the visible Lab badge
+     *  (Android 15 grants the background-start exemption to the process with the window). */
+    private fun viaLabProcess(context: Context, action: String, intent: Intent?): Boolean {
+        if (inLabProcess() || !runCatching { Nx2Bridge.isEnabled() }.getOrDefault(false) || !allowed(context)) return false
+        return runCatching {
+            context.startService(Intent(context, Nx2FrontService::class.java).setAction(action)
+                .apply { if (intent != null) putExtra(Nx2FrontService.EXTRA_SCREEN, intent) })
+            true
+        }.getOrDefault(false)
+    }
+
     fun startActivity(context: Context, intent: Intent) {
+        if (viaLabProcess(context, Nx2FrontService.ACTION_START_SCREEN, intent)) return
         withOverlay(context) { context.startActivity(intent) }
     }
 
     /** Brings Eden's task (the game screen's if there is one) to the front. */
-    fun bringToFront(context: Context): String = withOverlay(context) {
+    fun bringToFront(context: Context): String {
+        if (viaLabProcess(context, Nx2FrontService.ACTION_BRING_TO_FRONT, null)) return "asked the Lab process"
+        return bringToFrontHere(context)
+    }
+
+    private fun bringToFrontHere(context: Context): String = withOverlay(context) {
         runCatching {
             val manager = context.getSystemService(ActivityManager::class.java) ?: return@runCatching "no ActivityManager"
             val task = manager.appTasks.firstOrNull {

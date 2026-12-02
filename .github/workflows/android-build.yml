@@ -739,6 +739,32 @@ jobs:
           grep -nE "^e: |^w: .*error" "$LOG" | head -n 60 | emit kotlin-errors
           tail -n 120 "$LOG" | emit log-tail
 
+      - name: Symbol map of liblichii-android.so (for crash addresses)
+        if: success()
+        shell: bash
+        run: |
+          # The APK's library is stripped; NX2_FAULT lines and tombstones give liblichii-android.so+offset.
+          # Keep a sorted, demangled symbol map of the unstripped library to name those offsets.
+          lib="$(find upstream/src/android -type f -name liblichii-android.so -path '*arm64-v8a*' \
+                   -not -path '*stripped*' -printf '%s %p\n' 2>/dev/null | sort -n | tail -n1 | cut -d' ' -f2-)"
+          echo "Unstripped library: ${lib:-none}"
+          mkdir -p symbols
+          if [ -n "$lib" ]; then
+            nm=$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-nm 2>/dev/null | head -n1)
+            [ -z "$nm" ] && nm=$(ls "$ANDROID_HOME"/ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-nm 2>/dev/null | tail -n1)
+            "${nm:-nm}" -C -n --defined-only "$lib" | gzip -9 > symbols/liblichii-android-${{ github.run_number }}.nm.gz || true
+            ls -la symbols
+          fi
+
+      - name: Upload symbol map
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eden-nx2-symbols-${{ github.run_number }}
+          path: symbols/*.gz
+          if-no-files-found: ignore
+          retention-days: 30
+
       - name: Collect build metadata
         if: always()
         shell: bash

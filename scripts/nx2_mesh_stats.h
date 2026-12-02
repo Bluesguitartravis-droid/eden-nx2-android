@@ -77,15 +77,24 @@ inline void Refresh(State& state, std::chrono::steady_clock::time_point now) {
         return;
     }
     state.last_check = now;
-    if (const u64 program = Settings::GetCurrentProgramID(); program != state.addon_program) {
-        state.addon_program = program;
-        state.addon_all = program == Nx2FoliageAddons::kOcarina &&
-                          Nx2FoliageAddons::Enabled(program, Nx2FoliageAddons::kNone);
-        state.addon_performance = program == Nx2FoliageAddons::kOcarina &&
-                                  Nx2FoliageAddons::Enabled(program, Nx2FoliageAddons::kPerformance);
-        if (state.addon_all || state.addon_performance) {
-            LOG_INFO(Render_Vulkan, "Mesh draws: Add-Ons \"{}\" checked",
-                     state.addon_all ? Nx2FoliageAddons::kNone : Nx2FoliageAddons::kPerformance);
+    // Re-read every check (build 308): read once per program id, a change in Add-Ons followed by
+    // restarting the game in the same Eden process kept the old choice (Travis, Dec 1).
+    {
+        const u64 program = Settings::GetCurrentProgramID();
+        const bool all = program == Nx2FoliageAddons::kOcarina &&
+                         Nx2FoliageAddons::Enabled(program, Nx2FoliageAddons::kNone);
+        const bool performance =
+            program == Nx2FoliageAddons::kOcarina &&
+            Nx2FoliageAddons::Enabled(program, Nx2FoliageAddons::kPerformance);
+        if (program != state.addon_program || all != state.addon_all ||
+            performance != state.addon_performance) {
+            state.addon_program = program;
+            state.addon_all = all;
+            state.addon_performance = performance;
+            LOG_INFO(Render_Vulkan, "Mesh draws: Add-Ons {}",
+                     all           ? "\"No Grass or Foliage (built-in)\" checked"
+                     : performance ? "\"Performance Grass (built-in)\" checked"
+                                   : "with no grass option checked");
         }
     }
     state.stats = VideoCommon::Nx2LiveSwitch("EDEN_NX2_MESH_STATS") == "1";

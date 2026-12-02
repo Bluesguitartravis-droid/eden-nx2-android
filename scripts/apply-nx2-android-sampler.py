@@ -64,7 +64,7 @@ new = r'''#elif defined(__linux__) && (defined(__aarch64__) || defined(__x86_64_
 #include <ucontext.h>
 #include <unistd.h>
 
-#include "common/logging/log.h"
+#include "common/logging.h"
 #include "video_core/nx2_live_switch.h"
 
 #ifndef sigev_notify_thread_id

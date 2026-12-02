@@ -636,6 +636,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-vs-only.py upstream
 
+      - name: Single-buffer global memory loads use 32-bit offsets (EDEN_NX2_GMEM_LO32)
+        shell: bash
+        run: python3 scripts/apply-nx2-gmem-lo32.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

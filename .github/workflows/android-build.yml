@@ -632,6 +632,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-fps-cap-toggle.py upstream
 
+      - name: Vertex-shader-only draws for listed shaders (EDEN_NX2_VS_ONLY)
+        shell: bash
+        run: python3 scripts/apply-nx2-vs-only.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

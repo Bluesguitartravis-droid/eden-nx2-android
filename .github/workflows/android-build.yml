@@ -799,6 +799,8 @@ jobs:
           apk="$(find upstream/src/android -type f -name '*.apk' | head -n1)"
           mkdir -p dist && cp "$apk" "dist/Eden-NX2-Android-lichii-test-${{ github.run_number }}.apk"
           cp build-info.txt dist/
+          # Symbol map next to the APK (artifact downloads are blocked from Claude's workspace).
+          cp symbols/*.nm.gz dist/ 2>/dev/null || true
           TAG="lichii-test-${{ github.run_number }}"
           # Two builds publishing at once got HTTP 403 from the releases API: retry.
           # Builds 156 and 158 got "HTTP 403: Resource not accessible by integration" on every

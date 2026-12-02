@@ -634,6 +634,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-gmem-lo32.py upstream
 
+      - name: Sampling profiler for Eden's threads on Android (EDEN_NX2_SAMPLE_NOW)
+        shell: bash
+        run: python3 scripts/apply-nx2-android-sampler.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

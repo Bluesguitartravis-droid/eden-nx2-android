@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EDEN_NX2_GMEM_LO32=1 (read when shaders are built; restart): a global memory load routed to a
+"""EDEN_NX2_GMEM_LO32 (on by default from build 311; =0 turns it off; read when shaders are built; restart): a global memory load routed to a
 single candidate buffer (native pointers) skips the 64-bit range search and takes its offset from
 the low 32 bits of the address and of the buffer base. The guest's 64-bit address math (the high
 word of each pointer, ~20 integer ops per load) then becomes dead code the driver drops.
@@ -40,7 +40,7 @@ sub("""    struct Route {
     // NX2 EDEN_NX2_GMEM_LO32 (scripts/apply-nx2-gmem-lo32.py)
     static const bool nx2_lo32_enabled{[] {
         const char* const value{std::getenv("EDEN_NX2_GMEM_LO32")};
-        return value != nullptr && value[0] == '1';
+        return value == nullptr || value[0] != '0';
     }()};
     bool nx2_lo32_request{};
 """)

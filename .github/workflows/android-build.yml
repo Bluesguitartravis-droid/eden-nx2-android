@@ -312,7 +312,6 @@ jobs:
         run: python3 scripts/apply-nx2-switches-and-gpu-stats.py upstream
 
       - name: GPU-thread profiler on (test builds)
-        if: github.ref_name != 'main'
         shell: bash
         run: python3 scripts/apply-nx2-gpu-profile-on.py upstream
 
@@ -352,7 +351,6 @@ jobs:
         run: python3 scripts/apply-nx2-dlss-skip-network.py upstream
 
       - name: Profile GPU waits by call site
-        if: github.ref_name != 'main'
         shell: bash
         run: python3 scripts/apply-nx2-finish-sites.py upstream
 
@@ -369,17 +367,14 @@ jobs:
         run: python3 scripts/apply-nce-unmapped-access.py upstream
 
       - name: Profile host threads and NCE faults (test builds)
-        if: github.ref_name != 'main'
         shell: bash
         run: python3 scripts/apply-nx2-thread-cpu.py upstream
 
       - name: Probe cooperative matrix support (test builds)
-        if: github.ref_name != 'main'
         shell: bash
         run: python3 scripts/apply-nx2-coopmat-probe.py upstream
 
       - name: GPU-written invalidation stats (test builds)
-        if: github.ref_name != 'main'
         shell: bash
         run: python3 scripts/apply-nx2-invalidation-stats.py upstream
 
@@ -505,7 +500,6 @@ jobs:
         run: python3 scripts/apply-nx2-coopmat-guard.py upstream
 
       - name: Flush every log line (test builds)
-        if: github.ref_name != 'main'
         shell: bash
         run: python3 scripts/apply-nx2-log-flush.py upstream
 

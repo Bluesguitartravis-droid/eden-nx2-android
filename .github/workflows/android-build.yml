@@ -92,19 +92,34 @@ jobs:
           # Lichii is zortos293's continuation of Eglantine nx2 (9a435b5 is an ancestor).
           git clone --recursive --branch nx2 --single-branch \
             https://github.com/zortos293/Lichii.git upstream
-          # 1d471c6fa: Lichii nx2 of 2026-11-17 23:49 UTC (303 commits after dc9af208e, the base of
-          # builds 170-192). Lichii renamed the Kotlin package to io.github.zortos293.lichii; the
-          # applicationId (dev.eden.eden_emulator), so the app's data folder, is unchanged.
-          git -C upstream checkout 1d471c6fa
+          # a7c672a8f3: Lichii nx2 of 2026-11-24 17:31 UTC (61 commits after 8b84a70d, the base of
+          # builds 220-260: back-thread draw trims #2215, early submits when the GPU idles #2466,
+          # submissions at render-pass ends #2481, repeated-shutdown fix #2502, buffer collection
+          # below the trigger #2465, ...).
+          # Lichii renamed the Kotlin package to io.github.zortos293.lichii; the applicationId
+          # (dev.eden.eden_emulator), so the app's data folder, is unchanged.
+          # 271: a7c672a8f3 again. 261-268 lost the Vulkan device on Ocarina area loads on both bases;
+          # the cause was the barrier-free profiler clock (fenced again from 270), not the base.
+          git -C upstream checkout a7c672a8f3
           # godpow's ARM64 macro JIT (Djihads80/Eglantine PR #503, from an Odin 3), with the
           # split front using it; EDEN_NX2_MME_JIT=0 goes back to the interpreter.
           git -C upstream -c user.name=ci -c user.email=ci@localhost \
             am --3way "$GITHUB_WORKSPACE/patches/arm64-macro-jit.patch"
+          # From conongnang/Lichii oot-amd-perf (measured on Ocarina): kraibse's hot pages (guest
+          # pages the CPU rewrites every frame stay unprotected; EDEN_NX2_HOT_PAGES=0 at app start
+          # turns it off) and per-thread GPU page translation cache (EDEN_NX2_NO_TRANSLATION_CACHE=1),
+          # and the preflush of Ocarina's CPU-read GPU pages.
+          # 272: + Luke Evanson's zero-format TIC as the null texture (the format-0 assert before
+          # the device losses) and Frizti's collected guest writes (EDEN_NX2_GUEST_FAST=0 turns it off).
+          for p in oot-hot-pages gpu-translation-cache oot-preflush-cpu-read null-zero-format-tic guest-writes-collect; do
+            git -C upstream -c user.name=ci -c user.email=ci@localhost \
+              am --3way "$GITHUB_WORKSPACE/patches/$p.patch"
+          done
           # godpow's memory/texture fixes (patches/godpow-memory-textures.patch) are left out for
           # now: with them (131-136) Mario Kart World flashed blue and drew low-detail models.
           git -C upstream submodule update --init --recursive
           echo "NX2_COMMIT=$(git -C upstream rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "NX2_UPSTREAM=zortos293/Lichii:nx2@1d471c6+jit" >> "$GITHUB_ENV"
+          echo "NX2_UPSTREAM=zortos293/Lichii:nx2@a7c672a+jit+oot" >> "$GITHUB_ENV"
           git -C upstream log -1 --oneline
 
       - name: Install host build tools
@@ -200,6 +215,85 @@ jobs:
       - name: NX2_COPIES - log which image copies end render passes
         shell: bash
         run: python3 scripts/apply-nx2-copy-census.py upstream
+
+      - name: Render targets draw into padded texture images (Ocarina alias copies)
+        shell: bash
+        run: python3 scripts/apply-nx2-rt-padded-reuse.py upstream
+
+      - name: Android - a failed surface re-creation drops the frame (crash on app switch)
+        shell: bash
+        run: python3 scripts/apply-nx2-present-surface-retry.py upstream
+
+      - name: Pipeline cache saves copy their path (crash in SerializeVulkanPipelineCache)
+        shell: bash
+        run: python3 scripts/apply-nx2-pipeline-cache-save-fix.py upstream
+
+      - name: Ocarina FSR - takes the night's 854x480 scene; names why a frame has no camera
+        shell: bash
+        run: python3 scripts/apply-nx2-oot-camera-why.py upstream
+
+      - name: Guest wait-for-idle inside a render pass no longer ends it (EDEN_NX2_DEFER_WFI)
+        shell: bash
+        run: python3 scripts/apply-nx2-defer-wfi.py upstream
+
+      - name: Depth buffers bound without depth/stencil writes stay unmodified (alias copies)
+        shell: bash
+        run: python3 scripts/apply-nx2-depth-write-modify.py upstream
+
+      - name: Fragment shader math in fp16 with EDEN_NX2_RELAXED_FS=1 (experiment)
+        shell: bash
+        run: python3 scripts/apply-nx2-relaxed-fragment.py upstream
+
+      - name: Pointer loads read their buffers' bases once per invocation (routed helpers, Ocarina VS cost)
+        shell: bash
+        run: python3 scripts/apply-nx2-gmem-hoist2.py upstream
+
+      - name: Sign-bit integer ops read as floats become float negate/abs (EDEN_NX2_SIGN_FLOAT_OPS)
+        shell: bash
+        run: python3 scripts/apply-nx2-sign-bit-float-ops.py upstream
+
+      - name: Equal/mask acquires on the syncpoint shim or mirror shadow (count; EDEN_NX2_SHIM_ACQUIRE_PASS)
+        shell: bash
+        run: python3 scripts/apply-nx2-shim-acquires.py upstream
+
+      - name: Mirrored releases into diverted words noted with their value (EDEN_NX2_SHIM_ACQUIRE_PASS)
+        shell: bash
+        run: python3 scripts/apply-nx2-shadow-release-notes.py upstream
+
+      - name: Unmet acquires suspend without draining the back (EDEN_NX2_LAZY_SUSPEND)
+        shell: bash
+        run: python3 scripts/apply-nx2-lazy-suspend.py upstream
+
+      - name: Diverted words settle at the shadow's value (EDEN_NX2_SHADOW_SETTLE)
+        shell: bash
+        run: python3 scripts/apply-nx2-shadow-settle.py upstream
+
+      - name: Acquire switch defaults, settled unmet acquires (EDEN_NX2_SETTLED_NOT_MET)
+        shell: bash
+        run: python3 scripts/apply-nx2-settled-not-met.py upstream
+
+      - name: In-pass depth clears can start a new pass (EDEN_NX2_CLEAR_NEW_PASS, keeps Turnip's LRZ)
+        shell: bash
+        run: python3 scripts/apply-nx2-clear-new-pass.py upstream
+
+      - name: Frame trace totals every pass by extent and draw count (diagnostic)
+        shell: bash
+        run: python3 scripts/apply-nx2-pass-groups.py upstream
+
+      - name: Count fenced query reports; early-write test switch (EDEN_NX2_EARLY_FENCE_REPORTS)
+        shell: bash
+        run: python3 scripts/apply-nx2-early-fence-reports.py upstream
+
+      - name: Live shader skip for pricing effects (EDEN_NX2_SKIP_SHADERS, measurement aid)
+        shell: bash
+        run: python3 scripts/apply-nx2-skip-shaders.py upstream
+
+      - name: Live target-size skip for pricing shadows (EDEN_NX2_SKIP_EXTENT, measurement aid)
+        shell: bash
+        run: python3 scripts/apply-nx2-skip-extent.py upstream
+
+
+
 
       - name: Fastmem mapping diagnostics (NX2_HOSTMEM)
         shell: bash
@@ -329,6 +423,7 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-pipeline-stats.py upstream
 
+
       - name: Shader precache and build-all-cached switches (EDEN_NX2_PRECACHE, EDEN_NX2_BUILD_ALL_CACHED)
         shell: bash
         run: python3 scripts/apply-nx2-shader-precache.py upstream
@@ -383,6 +478,7 @@ jobs:
         run: |
           python3 -m py_compile scripts/apply-nx2-claude-bridge.py
           python3 scripts/apply-nx2-claude-bridge.py upstream "$RUNNER_TEMP/libnx2tunnel.so"
+          python3 scripts/apply-nx2-lab-lifecycle.py upstream
           test -f upstream/src/android/app/src/main/jniLibs/arm64-v8a/libnx2tunnel.so
 
       - name: NCE opens pages with GPU-written bytes for writing without waiting
@@ -412,6 +508,137 @@ jobs:
         if: github.ref_name != 'main'
         shell: bash
         run: python3 scripts/apply-nx2-log-flush.py upstream
+
+
+
+
+      - name: CPU backend from the switches file at each game boot (EDEN_NX2_CPU_BACKEND, measurement aid)
+        shell: bash
+        run: python3 scripts/apply-nx2-cpu-backend-live.py upstream
+
+      - name: NX2_HANG dumps (core interrupts) only with EDEN_NX2_HANG_DUMP=1
+        shell: bash
+        run: python3 scripts/apply-nx2-hang-dump-optin.py upstream
+
+      - name: NCE names undefined guest instructions; EDEN_NX2_NCE_SKIP_UNDEFINED=1 skips them
+        shell: bash
+        run: python3 scripts/apply-nx2-nce-undefined.py upstream
+
+      - name: NCE emulates counter reads that trap (CNTPCT/CNTVCT/CNTFRQ)
+        shell: bash
+        run: python3 scripts/apply-nx2-nce-counter-trap.py upstream
+
+      - name: EDEN_NX2_NCE_OPEN_PAGES read at each game boot
+        shell: bash
+        run: python3 scripts/apply-nx2-nce-open-pages-live.py upstream
+
+      - name: EDEN_NX2_NCE_COLLECT_WRITES read at each game boot
+        shell: bash
+        run: python3 scripts/apply-nx2-nce-collect-live.py upstream
+
+      - name: EDEN_NX2_NCE_OPEN_PAGES=2 downloads the GPU's bytes before opening a page
+        shell: bash
+        run: python3 scripts/apply-nx2-nce-open-download.py upstream
+
+      - name: NCE open pages are gathered by InvalidateGPUCache (the white world on NCE)
+        shell: bash
+        run: python3 scripts/apply-nx2-nce-open-gather.py upstream
+
+      - name: NCE open pages diagnostics (EDEN_NX2_NCE_OPEN_WHOLE, EDEN_NX2_NCE_OPEN_LOG)
+        shell: bash
+        run: python3 scripts/apply-nx2-nce-open-diag.py upstream
+
+      - name: EDEN_NX2_NCE_OPEN_ALL opens every cached page at an NCE write fault
+        shell: bash
+        run: python3 scripts/apply-nx2-nce-open-all.py upstream
+
+      - name: NCE patcher diagnostics (module log, trapped counter read dump)
+        shell: bash
+        run: python3 scripts/apply-nx2-nce-patch-diag.py upstream
+
+      - name: NCE patcher sees mods (fixes fast forward with Dynamic FPS patches)
+        shell: bash
+        run: python3 scripts/apply-nx2-nce-patch-mods.py upstream
+
+      - name: NCE fault breakdown and EDEN_NX2_NCE_FAULT_AHEAD
+        shell: bash
+        run: python3 scripts/apply-nx2-nce-fault-ahead.py upstream
+
+      - name: Profiler clock reads without barriers on ARM64
+        shell: bash
+        run: python3 scripts/apply-nx2-relaxed-profile-clock.py upstream
+
+      - name: EDEN_NX2_CLEAR_NEW_PASS read every 10 s
+        shell: bash
+        run: python3 scripts/apply-nx2-clear-new-pass-live.py upstream
+
+      - name: EDEN_NX2_DLSS_REPLACEMENT read at each game boot
+        shell: bash
+        run: python3 scripts/apply-nx2-dlss-replacement-live.py upstream
+
+      - name: EDEN_NX2_OOT_DETAIL (Ocarina ground layers, from Anka Native, MIT)
+        shell: bash
+        run: python3 scripts/apply-nx2-oot-detail.py upstream
+
+      - name: EDEN_NX2_TEX_LOD_BIAS (coarser texture mips, read at each game boot)
+        shell: bash
+        run: python3 scripts/apply-nx2-tex-lod-bias.py upstream
+
+      - name: EDEN_NX2_LIST_INDIRECT_ANY_LIMIT (GPU-written dispatch sizes on the Adreno's grid limits, live)
+        shell: bash
+        run: python3 scripts/apply-nx2-list-indirect-any-limit.py upstream
+
+      - name: Kept GPU-written lists counted by kind (with the list indirect log)
+        shell: bash
+        run: python3 scripts/apply-nx2-list-notcall-stats.py upstream
+
+      - name: Apply NX2 list draw on the back and trusted ring pages (switches)
+        shell: bash
+        run: python3 scripts/apply-nx2-list-draw-back.py upstream
+
+      - name: Mesh emulation line-major output, per-pipeline stats and live skip
+        shell: bash
+        run: python3 scripts/apply-nx2-mesh-layout.py upstream
+
+      - name: Ocarina foliage options in Add-Ons
+        shell: bash
+        run: python3 scripts/apply-nx2-foliage-addons.py upstream
+
+      - name: Mesh packing eligibility log
+        shell: bash
+        run: python3 scripts/apply-nx2-mesh-pack-check.py upstream
+
+      - name: Mesh emulation packs two mesh workgroups per compute workgroup
+        shell: bash
+        run: python3 scripts/apply-nx2-mesh-pack.py upstream
+
+      - name: Use VK_EXT_mesh_shader when the driver has it but Android's loader hides it
+        shell: bash
+        run: python3 scripts/apply-nx2-hidden-mesh-ext.py upstream
+
+      - name: Keys check reloads the keys before the "keys missing" dialog
+        shell: bash
+        run: python3 scripts/apply-nx2-keys-check-retry.py upstream
+
+      - name: NX2_POWER log line (bus clocks, battery, GPU power level)
+        shell: bash
+        run: python3 scripts/apply-nx2-power-log.py upstream
+
+      - name: Frame generation motion search stops at a coarser pyramid level (EDEN_NX2_FG_FLOW_LEVEL)
+        shell: bash
+        run: python3 scripts/apply-nx2-fg-flow-level.py upstream
+
+      - name: In-game quick settings 20 FPS cap switch
+        shell: bash
+        run: python3 scripts/apply-nx2-fps-cap-toggle.py upstream
+
+      - name: Vertex-shader-only draws for listed shaders (EDEN_NX2_VS_ONLY)
+        shell: bash
+        run: python3 scripts/apply-nx2-vs-only.py upstream
+
+      - name: Single-buffer global memory loads use 32-bit offsets (EDEN_NX2_GMEM_LO32)
+        shell: bash
+        run: python3 scripts/apply-nx2-gmem-lo32.py upstream
 
       - name: Detect Android build requirements
         id: android_req
@@ -524,6 +751,32 @@ jobs:
           grep -nE "^e: |^w: .*error" "$LOG" | head -n 60 | emit kotlin-errors
           tail -n 120 "$LOG" | emit log-tail
 
+      - name: Symbol map of liblichii-android.so (for crash addresses)
+        if: success()
+        shell: bash
+        run: |
+          # The APK's library is stripped; NX2_FAULT lines and tombstones give liblichii-android.so+offset.
+          # Keep a sorted, demangled symbol map of the unstripped library to name those offsets.
+          lib="$(find upstream/src/android -type f -name liblichii-android.so -path '*arm64-v8a*' \
+                   -not -path '*stripped*' -printf '%s %p\n' 2>/dev/null | sort -n | tail -n1 | cut -d' ' -f2-)"
+          echo "Unstripped library: ${lib:-none}"
+          mkdir -p symbols
+          if [ -n "$lib" ]; then
+            nm=$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-nm 2>/dev/null | head -n1)
+            [ -z "$nm" ] && nm=$(ls "$ANDROID_HOME"/ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-nm 2>/dev/null | tail -n1)
+            "${nm:-nm}" -C -n --defined-only "$lib" | gzip -9 > symbols/liblichii-android-${{ github.run_number }}.nm.gz || true
+            ls -la symbols
+          fi
+
+      - name: Upload symbol map
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eden-nx2-symbols-${{ github.run_number }}
+          path: symbols/*.gz
+          if-no-files-found: ignore
+          retention-days: 30
+
       - name: Collect build metadata
         if: always()
         shell: bash
@@ -558,6 +811,8 @@ jobs:
           apk="$(find upstream/src/android -type f -name '*.apk' | head -n1)"
           mkdir -p dist && cp "$apk" "dist/Eden-NX2-Android-lichii-test-${{ github.run_number }}.apk"
           cp build-info.txt dist/
+          # Symbol map next to the APK (artifact downloads are blocked from Claude's workspace).
+          cp symbols/*.nm.gz dist/ 2>/dev/null || true
           TAG="lichii-test-${{ github.run_number }}"
           # Two builds publishing at once got HTTP 403 from the releases API: retry.
           # Builds 156 and 158 got "HTTP 403: Resource not accessible by integration" on every

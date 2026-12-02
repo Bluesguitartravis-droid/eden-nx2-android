@@ -36,6 +36,7 @@ import io.github.zortos293.lichii.features.settings.model.LongSetting
 import io.github.zortos293.lichii.features.settings.model.ShortSetting
 import io.github.zortos293.lichii.features.settings.model.StringSetting
 import io.github.zortos293.lichii.utils.GameHelper
+import io.github.zortos293.lichii.utils.GpuDriverHelper
 import io.github.zortos293.lichii.utils.NativeConfig
 import io.github.zortos293.lichii.utils.Nx2FlightRecorder
 import org.json.JSONArray
@@ -70,6 +71,7 @@ object Nx2Bridge {
     private val PROTOCOLS = listOf("2025-06-18", "2025-03-26", "2024-11-05")
 
     private lateinit var app: Application
+    internal fun appContext(): Context = app
     private var server: ServerSocket? = null
     private val pool = Executors.newFixedThreadPool(4) { r ->
         Thread(r, "NX2-Bridge").apply { isDaemon = true }
@@ -81,6 +83,55 @@ object Nx2Bridge {
         private set
     @Volatile var requestCount = 0
         private set
+
+    // ---- game screen state (scripts/apply-nx2-lab-lifecycle.py) ------------------------------
+    /** Whether EmulationActivity is resumed (in front and running), as it last reported. */
+    @Volatile var gameScreenResumed = false
+    /** The game screen's last lifecycle events, newest last (status shows them). */
+    private val gameScreenEvents = ArrayDeque<String>()
+
+    /** Called by EmulationActivity on each lifecycle change. */
+    fun noteGameScreen(event: String, resumed: Boolean? = null) {
+        if (resumed != null) gameScreenResumed = resumed
+        val line = java.text.SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(java.util.Date()) +
+            " " + event
+        synchronized(gameScreenEvents) {
+            gameScreenEvents.addLast(line)
+            while (gameScreenEvents.size > 12) gameScreenEvents.removeFirst()
+        }
+    }
+
+    fun gameScreenHistory(): String = synchronized(gameScreenEvents) { gameScreenEvents.joinToString(" | ") }
+
+    /** Other apps' screens that came to the front in the last [windowMs] ms, newest last, from
+     *  UsageStatsManager. Needs "Usage access" for Eden (Settings > Apps > Special app access). */
+    fun recentForegroundApps(context: Context, windowMs: Long = 30_000): String = runCatching {
+        val appOps = context.getSystemService(android.app.AppOpsManager::class.java)
+        @Suppress("DEPRECATION")
+        val mode = appOps?.checkOpNoThrow(android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+            android.os.Process.myUid(), context.packageName)
+        if (mode != android.app.AppOpsManager.MODE_ALLOWED) {
+            return "usage access not granted (Settings > Apps > Special app access > Usage access > Eden)"
+        }
+        val usage = context.getSystemService(android.app.usage.UsageStatsManager::class.java)
+            ?: return "no UsageStatsManager"
+        val now = System.currentTimeMillis()
+        val events = usage.queryEvents(now - windowMs, now)
+        val event = android.app.usage.UsageEvents.Event()
+        val seen = ArrayList<String>()
+        val format = java.text.SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+        while (events.hasNextEvent()) {
+            events.getNextEvent(event)
+            val kind = when (event.eventType) {
+                android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED -> "resumed"
+                android.app.usage.UsageEvents.Event.ACTIVITY_PAUSED -> "paused"
+                else -> continue
+            }
+            seen.add(format.format(java.util.Date(event.timeStamp)) + " " + kind + " " +
+                event.packageName + "/" + (event.className?.substringAfterLast('.') ?: "?"))
+        }
+        if (seen.isEmpty()) "no activity changes" else seen.takeLast(16).joinToString(" | ")
+    }.getOrElse { "failed: ${it.javaClass.simpleName}: ${it.message}" }
 
     /** Frame statistics since the last call (NX2 Claude Lab window in nx2_session.h). */
     @JvmStatic external fun nativeLiveFrames(): String
@@ -97,6 +148,30 @@ object Nx2Bridge {
     fun initialize(application: Application) {
         app = application
         if (isEnabled()) start()
+        launchPendingGame(application)
+    }
+
+    internal fun pendingLaunchFile(context: Context) = File(File(context.filesDir, "nx2-lab"), "pending_launch.txt")
+
+    /** After restart_app with relaunch_game: start the remembered game once Eden is up. */
+    private fun launchPendingGame(application: Application) {
+        val file = pendingLaunchFile(application)
+        if (!file.exists()) return
+        val fresh = System.currentTimeMillis() - file.lastModified() < 120_000
+        val path = runCatching { file.readText().trim() }.getOrDefault("")
+        file.delete()
+        if (!fresh || path.isEmpty()) return
+        Thread({
+            Thread.sleep(4000)
+            runCatching {
+                Nx2BackgroundStart.startActivity(application, Nx2Tools.gameIntent(application, path))
+                Nx2Tools.keepGameInFront(application)
+                io.github.zortos293.lichii.utils.Log.info("[NX2_LIFECYCLE] Lab: restart_app relaunched the last game")
+            }.onFailure {
+                runCatching { io.github.zortos293.lichii.utils.Log.warning(
+                    "[NX2_LIFECYCLE] Lab: relaunch after restart failed: ${it.message}") }
+            }
+        }, "NX2-Relaunch").apply { isDaemon = true }.start()
     }
 
     fun isEnabled(): Boolean = prefs().getBoolean(KEY_ENABLED, false)
@@ -321,11 +396,14 @@ internal object Nx2Tools {
                 .put("top", prop("integer", "How many shaders, default 15"))), true))
         .put(tool("list_settings", "Every setting key with its type and current value.",
             schema(JSONObject().put("filter", prop("string", "Substring of the key (optional)"))), true))
-        .put(tool("set_setting", "Change a setting by key (the game's own settings when a game with " +
-            "custom settings is running, else the global ones) and save it. Says whether it needs a restart.",
+        .put(tool("set_setting", "Change a setting by key and save it. scope auto (default): the running " +
+            "game's own settings when it has them, else the global ones; game: the last game's own settings " +
+            "(config/custom/<id>.ini, created if needed); global: config.ini (refused while a game with its " +
+            "own settings runs). Says when it takes effect.",
             schema(JSONObject()
                 .put("key", prop("string", "Setting key, e.g. resolution_setup"))
-                .put("value", prop("string", "New value (number, true/false or text)")),
+                .put("value", prop("string", "New value (number, true/false or text)"))
+                .put("scope", prop("string", "auto, game or global")),
                 listOf("key", "value")), false))
         .put(tool("get_switches", "The EDEN_NX2_* switches file and the switches in effect now.", schema(), true))
         .put(tool("set_switches", "Replace the switches file (NAME=VALUE lines; empty clears it). " +
@@ -338,6 +416,8 @@ internal object Nx2Tools {
         .put(tool("restart_app", "Restart Eden (switches and restart-only settings take effect), " +
             "then start the last game again unless relaunch_game is false.",
             schema(JSONObject().put("relaunch_game", prop("boolean", "Default true"))), false))
+        .put(tool("exit_game", "Exit the running game to Eden's game list, as the in-game Exit does " +
+            "(Eden keeps running). Use between tests instead of restart_app.", schema(), false))
         .put(tool("pause", "Pause or resume emulation.",
             schema(JSONObject().put("paused", prop("boolean", "true pauses, false resumes")),
                 listOf("paused")), false))
@@ -359,12 +439,36 @@ internal object Nx2Tools {
             "left|right, x?, y?, hold_ms?, wait_ms?}. At most 60 s in total.",
             schema(JSONObject().put("steps", JSONObject().put("type", "array")
                 .put("items", JSONObject().put("type", "object"))), listOf("steps")), false))
-        .put(tool("show_message", "Show a short message on the game screen for a few seconds " +
-            "(needs \"Show Claude in game\" on in Claude Lab).",
+        .put(tool("show_message", "Write to the player on the game screen: the message goes into the " +
+            "in-game chat panel and shows as a bubble for a few seconds (needs \"Show Claude in game\" " +
+            "on in Claude Lab). The player's replies are NX2_CHAT lines in the log.",
             schema(JSONObject()
                 .put("text", prop("string", "The message, one or two short lines"))
                 .put("seconds", prop("integer", "How long, default 6, 2..60")),
                 listOf("text")), false))
+        .put(tool("say", "Write to the player in the chat panel on the game screen (they read it " +
+            "while playing and can reply there). Keep it short. Use wait_for_player to read replies.",
+            schema(JSONObject().put("text", prop("string", "The message")), listOf("text")), false))
+        .put(tool("wait_for_player", "Wait up to 50 s for the player to write in the in-game chat " +
+            "or mark a moment; returns what they wrote (nothing if they did not). Call it again and " +
+            "again to keep the conversation going while they play.",
+            schema(JSONObject().put("seconds", prop("integer", "5..50, default 45"))), true))
+        .put(tool("chat_history", "The last messages of the in-game chat, oldest first.",
+            schema(JSONObject().put("count", prop("integer", "Default 20, at most 200"))), true))
+        .put(tool("list_files", "Files under Eden's data folders (read-only view): root \"external\" " +
+            "(Android/data/<app>/files: log, shader cache, nx2 dumps) or \"internal\" (app files). " +
+            "Paths are relative to the root. Use with read_file to fetch e.g. EDEN_NX2_SHADER_DUMP output.",
+            schema(JSONObject()
+                .put("root", prop("string", "external (default) or internal"))
+                .put("path", prop("string", "Folder relative to the root, default the root itself"))
+                .put("match", prop("string", "Only names containing this text (e.g. -cs-11487d5300)"))), true))
+        .put(tool("read_file", "Read part of a file under Eden's data folders as base64 (at most 96 KiB a " +
+            "call). Returns size, offset, length and the data.",
+            schema(JSONObject()
+                .put("root", prop("string", "external (default) or internal"))
+                .put("path", prop("string", "File relative to the root"))
+                .put("offset", prop("integer", "Byte offset, default 0"))
+                .put("length", prop("integer", "Bytes, default and at most 98304")), listOf("path")), true))
         .put(tool("watch", "Watch the game for up to 50 s: frame rate, frame times, GPU load and " +
             "shader building every second, pictures of hitches or drops (up to two), marks the " +
             "player made meanwhile, and a screenshot at the end. Call it again and again to keep " +
@@ -377,8 +481,19 @@ internal object Nx2Tools {
             "the native heap and Java heap totals. Takes about a second.",
             schema(JSONObject().put("top", prop("integer", "How many groups, default 25"))), true))
         .put(tool("last_exit", "How Eden's previous runs ended, as Android recorded it (low " +
-            "memory, crash, user closed it, ...), with memory use at the time.",
-            schema(JSONObject().put("count", prop("integer", "How many, default 3"))), true))
+            "memory, crash, user closed it, ...), with memory use at the time. tombstone=true adds, for " +
+            "the newest native crash, the readable text of Android's crash report (abort message, " +
+            "thread, backtrace). anr=true adds, for the newest 'not responding' exit, Android's ANR " +
+            "trace (what each of Eden's threads was doing, main thread first).",
+            schema(JSONObject().put("count", prop("integer", "How many, default 3"))
+                .put("anr", prop("boolean", "Add the newest ANR trace"))
+                .put("tombstone", prop("boolean", "Add the newest native crash report"))), true))
+        .put(tool("read_logcat", "Android's system log lines from Eden's own processes (what " +
+            "Android, the driver and libraries logged: abort messages, GPU faults, hwui), newest last. " +
+            "Survives an Eden crash until the log buffer wraps.",
+            schema(JSONObject()
+                .put("pattern", prop("string", "Regular expression lines must match (optional)"))
+                .put("max_lines", prop("integer", "Default 200, at most 2000"))), true))
         .put(tool("recent_frames", "The game frames Eden saved in the last half minute (one every " +
             "2.5 s, 480x270), newest first, with their age. For \"what just happened\".",
             schema(JSONObject().put("count", prop("integer", "How many, default 4, at most 12"))), true))
@@ -386,6 +501,28 @@ internal object Nx2Tools {
             "first): id, time, note.", schema(), true))
         .put(tool("get_mark", "A marked moment's full-size screenshot and note.",
             schema(JSONObject().put("id", prop("string", "Mark id from list_marks")), listOf("id")), true))
+        .put(tool("install_build", "Download a test build of Eden from the eden-nx2-android GitHub " +
+            "releases (lichii-test-<n>) and install it over this one. Eden and this connection stop while " +
+            "Android installs and come back by themselves after ~20-60 s; then check update_status and " +
+            "status. The first time, the player has to allow it on the device.",
+            schema(JSONObject().put("build", prop("string", "Build number, e.g. 215, or latest")),
+                listOf("build")), false))
+        .put(tool("list_drivers", "The GPU driver zips Eden has stored, which one the global settings " +
+            "select and which one the last game's own settings select (if they do), and the driver " +
+            "installed for the next launch.", schema(JSONObject()), true))
+        .put(tool("install_driver", "Download a Turnip NX2 driver from the eden-nx2-android GitHub " +
+            "releases (turnip-nx2-<n>), store it with Eden's GPU drivers and select it (global settings, and " +
+            "the last game's own settings when they name a driver). No game may be running. It is loaded " +
+            "at the next game launch.",
+            schema(JSONObject().put("build", prop("string", "Driver build number, e.g. 2, or latest")),
+                listOf("build")), false))
+        .put(tool("select_driver", "Select a stored GPU driver by part of its name or file name (see " +
+            "list_drivers), or \"system\" for the device's own driver. Same scope as install_driver. No " +
+            "game may be running.",
+            schema(JSONObject().put("name", prop("string", "Part of the driver's name, or system")),
+                listOf("name")), false))
+        .put(tool("update_status", "What the last install_build runs did (downloaded, waiting for the " +
+            "player, installed, failed) and when Eden was last updated.", schema(), true))
         .put(tool("notebook_read", "The lab notebook kept on the device between sessions.", schema(), true))
         .put(tool("notebook_append", "Add a dated entry to the lab notebook (findings, measurements, " +
             "suggestions for code changes).",
@@ -402,28 +539,65 @@ internal object Nx2Tools {
             "frame_trace_summary" -> text(frameTrace(context, args.optInt("seconds", 30),
                 args.optInt("top", 15).coerceIn(1, 60)))
             "list_settings" -> text(listSettings(args.optString("filter", "")))
-            "set_setting" -> text(setSetting(args.getString("key"), args.get("value").toString()))
+            "set_setting" -> text(setSetting(context, args.getString("key"), args.get("value").toString(),
+                args.optString("scope", "auto")))
             "get_switches" -> text(getSwitches())
             "set_switches" -> text(setSwitches(args.getString("lines")))
             "list_games" -> text(listGames(context).toString(2))
             "launch_game" -> text(launchGame(context, args.getString("query")))
             "restart_app" -> text(restartApp(context, args.optBoolean("relaunch_game", true)))
+            "exit_game" -> text(exitGame())
             "pause" -> text(pause(args.getBoolean("paused")))
             "screenshot" -> screenshot(args.optInt("width", 960).coerceIn(160, 1920))
             "press" -> text(press(args.getJSONArray("buttons"), args.optLong("hold_ms", 120)))
             "move_stick" -> text(moveStick(args.getString("stick"), args.getDouble("x"),
                 args.getDouble("y"), args.optLong("hold_ms", 500)))
             "input_sequence" -> text(sequence(args.getJSONArray("steps")))
-            "show_message" -> text(if (Nx2Overlay.showMessage(args.getString("text"), args.optInt("seconds", 6)))
-                "Shown" else "Not shown: no game on screen, or \"Show Claude in game\" is off")
+            // Build 204: the bubble alone was not seen on the Odin; the message also goes into the
+            // chat panel, which the player does see.
+            "show_message" -> {
+                val message = args.getString("text")
+                val panel = Nx2Overlay.say(message)
+                val bubble = Nx2Overlay.showMessage(message, args.optInt("seconds", 6))
+                text(if (panel || bubble) "Shown (chat panel and bubble)"
+                    else "Not shown: no game on screen, or \"Show Claude in game\" is off (kept in the chat)")
+            }
+            "say" -> text(if (Nx2Overlay.say(args.getString("text"))) "Shown in the chat panel"
+                else "Saved in the chat, but the panel is not on screen (no game running, or " +
+                    "\"Show Claude in game\" is off)")
+            "wait_for_player" -> {
+                Nx2Chat.load(context)
+                val seconds = args.optInt("seconds", 45).coerceIn(5, 50)
+                val got = Nx2Chat.waitForPlayer(seconds * 1000L)
+                text(if (got.isEmpty()) "Nothing from the player in $seconds s"
+                    else got.joinToString("\n") { Nx2Chat.format(it) })
+            }
+            "chat_history" -> {
+                Nx2Chat.load(context)
+                val recent = Nx2Chat.recent(args.optInt("count", 20).coerceIn(1, 200))
+                text(if (recent.isEmpty()) "(no messages yet)" else recent.joinToString("\n") { Nx2Chat.format(it) })
+            }
             "watch" -> watch(context, args.optInt("seconds", 30).coerceIn(5, 50), args.optBoolean("screenshot", true))
             "memory_breakdown" -> text(memoryBreakdown(args.optInt("top", 25).coerceIn(5, 80)))
-            "last_exit" -> text(lastExit(context, args.optInt("count", 3).coerceIn(1, 10)))
+            "last_exit" -> text(lastExit(context, args.optInt("count", 3).coerceIn(1, 10)) +
+                (if (args.optBoolean("tombstone", false)) "\n\n" + tombstone(context) else "") +
+                (if (args.optBoolean("anr", false)) "\n\n" + anrTrace(context) else ""))
+            "read_logcat" -> text(readLogcat(args.optString("pattern", ""),
+                args.optInt("max_lines", 200).coerceIn(1, 2000)))
             "recent_frames" -> recentFrames(args.optInt("count", 4).coerceIn(1, 12))
             "list_marks" -> text(listMarks(context))
+            "install_build" -> text(Nx2Updater.install(context, args.optString("build", "latest")))
+            "update_status" -> text(Nx2Updater.status(context))
+            "list_drivers" -> text(listDrivers(context))
+            "install_driver" -> text(installDriver(context, args.optString("build", "latest")))
+            "select_driver" -> text(selectDriver(context, args.getString("name")))
             "get_mark" -> getMark(context, args.getString("id"))
             "notebook_read" -> text(notebook(context).let { if (it.isFile) it.readText() else "(empty)" })
             "notebook_append" -> text(notebookAppend(context, args.getString("text")))
+            "list_files" -> text(listFiles(context, args.optString("root", "external"), args.optString("path", ""),
+                args.optString("match", "")))
+            "read_file" -> text(readFile(context, args.optString("root", "external"), args.getString("path"),
+                args.optLong("offset", 0L), args.optInt("length", 98304)))
             else -> error("Unknown tool $name")
         }
     } catch (failure: Exception) {
@@ -432,8 +606,9 @@ internal object Nx2Tools {
 
     /** Tools the Lab process (":nx2lab") answers by itself while Eden's own process is down:
      *  they only read or write files and settings, never the emulator. */
-    val OFFLINE = setOf("status", "read_log", "last_exit", "list_marks", "get_mark", "notebook_read",
-        "notebook_append", "get_switches", "set_switches", "list_games")
+    val OFFLINE = setOf("status", "read_log", "last_exit", "read_logcat", "list_marks", "get_mark", "notebook_read",
+        "notebook_append", "get_switches", "set_switches", "list_games", "list_files", "read_file",
+        "install_build", "update_status")
 
     fun callOffline(context: Context, name: String, args: JSONObject, why: String): JSONObject = try {
         when (name) {
@@ -446,6 +621,48 @@ internal object Nx2Tools {
         }
     } catch (failure: Exception) {
         error(failure.toString())
+    }
+
+    /** Eden's data folders for list_files / read_file; a path may not leave its root. */
+    private fun dataFile(context: Context, root: String, path: String): File {
+        val base = when (root) {
+            "internal" -> context.filesDir
+            else -> context.getExternalFilesDir(null) ?: throw IllegalStateException("No external files folder")
+        }.canonicalFile
+        val target = File(base, path.trimStart('/')).canonicalFile
+        if (target != base && !target.path.startsWith(base.path + File.separator)) {
+            throw IllegalArgumentException("$path is outside the $root folder")
+        }
+        return target
+    }
+
+    private fun listFiles(context: Context, root: String, path: String, match: String): String {
+        val dir = dataFile(context, root, path)
+        if (!dir.isDirectory) return "${dir.path} is not a folder"
+        val entries = dir.listFiles()?.filter { match.isEmpty() || it.name.contains(match) }
+            ?.sortedBy { it.name } ?: return "(cannot list ${dir.path})"
+        val out = StringBuilder("${dir.path} (${entries.size} entries)\n")
+        for (entry in entries.take(500)) {
+            out.append(if (entry.isDirectory) "d " else "f ").append(entry.name)
+            if (entry.isFile) out.append("  ").append(entry.length())
+            out.append('\n')
+        }
+        if (entries.size > 500) out.append("... ${entries.size - 500} more\n")
+        return out.toString()
+    }
+
+    private fun readFile(context: Context, root: String, path: String, offset: Long, length: Int): String {
+        val file = dataFile(context, root, path)
+        if (!file.isFile) return "${file.path} is not a file"
+        val size = file.length()
+        val start = offset.coerceIn(0L, size)
+        val count = minOf(length.coerceIn(1, 98304).toLong(), size - start).toInt()
+        val data = ByteArray(count)
+        java.io.RandomAccessFile(file, "r").use { source ->
+            source.seek(start)
+            source.readFully(data)
+        }
+        return "size=$size offset=$start length=$count\n" + Base64.encodeToString(data, Base64.NO_WRAP)
     }
 
     fun offlineStatus(context: Context, why: String): String {
@@ -502,8 +719,8 @@ internal object Nx2Tools {
         var device: String? = null
         var driver: String? = null
         for (line in head.lineSequence()) {
-            if (device == null) line.substringAfter("Render.Vulkan <Info>", "").substringAfter("Device: ", "").takeIf { it.isNotEmpty() }?.let { device = it.trim() }
-            if (driver == null) line.substringAfter("Render.Vulkan <Info>", "").substringAfter("Driver: ", "").takeIf { it.isNotEmpty() }?.let { driver = it.trim() }
+            if (device == null) line.substringAfter(":Report: Device: ", "").takeIf { it.isNotEmpty() }?.let { device = it.trim() }
+            if (driver == null) line.substringAfter(":Report: Driver: ", "").takeIf { it.isNotEmpty() }?.let { driver = it.trim() }
             if (device != null && driver != null) break
         }
         if (device == null) return null
@@ -539,7 +756,19 @@ internal object Nx2Tools {
         // renderer logs its device and driver at boot ("Driver: ...", "Device: ..."): read those.
         if (isRunning) gpuFromLog(context)?.let { gpuLine = it }
         out.append(gpuLine ?: "gpu=(read while a game runs)").append('\n')
-        out.append("per_game_settings_loaded=").append(runCatching { NativeConfig.isPerGameConfigLoaded() }.getOrDefault(false)).append('\n')
+        out.append("game_screen=").append(if (Nx2Bridge.gameScreenResumed) "in front" else "not in front")
+            .append(" [").append(Nx2Bridge.gameScreenHistory()).append("]\n")
+        out.append("front_apps_30s=").append(Nx2Bridge.recentForegroundApps(context)).append('\n')
+        out.append("start_from_background=").append(Nx2BackgroundStart.describe(context))
+            .append(if (Nx2LabBadge.keepAwake(context)) "; screen kept on by the Lab badge"
+                else "; screen may sleep (Keep the screen on for Claude is off)").append('\n')
+        val gameConfig = lastGameConfig(context)
+        out.append("game_settings=").append(when {
+            gameConfig == null -> "-"
+            gameConfig.custom.isFile -> "the last game has its own settings (" + gameConfig.custom.name +
+                "); set_setting changes them while it runs"
+            else -> "the last game uses the global settings"
+        }).append('\n')
         for (key in listOf("resolution_setup", "oot_anti_aliasing", "anti_aliasing", "scaling_filter",
             "vram_usage_mode", "precache_shaders", "use_vsync", "gpu_accuracy", "use_disk_shader_cache")) {
             out.append(key).append('=').append(getSetting(key) ?: "?").append('\n')
@@ -557,13 +786,14 @@ internal object Nx2Tools {
 
     private fun performance(context: Context, seconds: Int): String {
         val out = StringBuilder()
-        val memory = Debug.MemoryInfo()
-        Debug.getMemoryInfo(memory)
+        // VmRSS from /proc/self/status: PSS (Debug.getMemoryInfo) walks every mapping and stalls
+        // the game for ~100+ ms (see Nx2FlightRecorder.procStatusKib).
+        val status = io.github.zortos293.lichii.utils.Nx2FlightRecorder.procStatusKib()
         val manager = context.getSystemService(ActivityManager::class.java)
         val system = ActivityManager.MemoryInfo()
         manager.getMemoryInfo(system)
         val power = context.getSystemService(PowerManager::class.java)
-        out.append("app_pss_mib=").append(memory.totalPss / 1024)
+        out.append("app_rss_mib=").append((status["VmRSS"] ?: -1024L) / 1024)
             .append(" system_available_mib=").append(system.availMem / 1048576)
             .append(" system_low_memory=").append(system.lowMemory).append('\n')
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -651,35 +881,35 @@ internal object Nx2Tools {
 
     // ---- settings ---------------------------------------------------------------------------
 
-    private data class Known(val type: String, val get: () -> String, val set: (String) -> Unit)
+    private data class Known(val type: String, val get: (Boolean) -> String, val set: (String) -> Unit)
 
     private fun known(key: String): Known? {
         BooleanSetting.entries.firstOrNull { it.key == key }?.let {
-            return Known("boolean", { NativeConfig.getBoolean(key, false).toString() },
+            return Known("boolean", { global -> NativeConfig.getBoolean(key, global).toString() },
                 { NativeConfig.setBoolean(key, parseBool(it)) })
         }
         IntSetting.entries.firstOrNull { it.key == key }?.let {
-            return Known("int", { NativeConfig.getInt(key, false).toString() },
+            return Known("int", { global -> NativeConfig.getInt(key, global).toString() },
                 { v -> NativeConfig.setInt(key, v.trim().toInt()) })
         }
         ByteSetting.entries.firstOrNull { it.key == key }?.let {
-            return Known("byte", { NativeConfig.getByte(key, false).toString() },
+            return Known("byte", { global -> NativeConfig.getByte(key, global).toString() },
                 { v -> NativeConfig.setByte(key, v.trim().toInt().toByte()) })
         }
         ShortSetting.entries.firstOrNull { it.key == key }?.let {
-            return Known("short", { NativeConfig.getShort(key, false).toString() },
+            return Known("short", { global -> NativeConfig.getShort(key, global).toString() },
                 { v -> NativeConfig.setShort(key, v.trim().toInt().toShort()) })
         }
         FloatSetting.entries.firstOrNull { it.key == key }?.let {
-            return Known("float", { NativeConfig.getFloat(key, false).toString() },
+            return Known("float", { global -> NativeConfig.getFloat(key, global).toString() },
                 { v -> NativeConfig.setFloat(key, v.trim().toFloat()) })
         }
         LongSetting.entries.firstOrNull { it.key == key }?.let {
-            return Known("long", { NativeConfig.getLong(key, false).toString() },
+            return Known("long", { global -> NativeConfig.getLong(key, global).toString() },
                 { v -> NativeConfig.setLong(key, v.trim().toLong()) })
         }
         StringSetting.entries.firstOrNull { it.key == key }?.let {
-            return Known("string", { NativeConfig.getString(key, false) },
+            return Known("string", { global -> NativeConfig.getString(key, global) },
                 { v -> NativeConfig.setString(key, v) })
         }
         return null
@@ -691,33 +921,206 @@ internal object Nx2Tools {
         else -> throw IllegalArgumentException("Not a boolean: $value")
     }
 
-    private fun getSetting(key: String): String? = runCatching { known(key)?.get?.invoke() }.getOrNull()
+    private fun getSetting(key: String, global: Boolean = false): String? =
+        runCatching { known(key)?.get?.invoke(global) }.getOrNull()
 
     private fun listSettings(filter: String): String {
         val keys = (BooleanSetting.entries.map { it.key } + IntSetting.entries.map { it.key } +
             ByteSetting.entries.map { it.key } + ShortSetting.entries.map { it.key } +
             FloatSetting.entries.map { it.key } + LongSetting.entries.map { it.key } +
             StringSetting.entries.map { it.key }).distinct().sorted()
+        // A game with its own settings running: show its value and, where it differs, the global one.
+        val gameOwn = running() && lastGameConfig(Nx2Bridge.appContext())?.custom?.isFile == true
         return keys.filter { filter.isEmpty() || it.contains(filter, ignoreCase = true) }.joinToString("\n") { key ->
             val k = known(key)
             val restart = runCatching { !NativeConfig.getIsRuntimeModifiable(key) }.getOrDefault(true)
-            "$key (${k?.type}) = ${getSetting(key)}" + if (restart) " [restart]" else ""
+            val value = getSetting(key)
+            val global = if (gameOwn) getSetting(key, global = true) else null
+            "$key (${k?.type}) = $value" +
+                (if (global != null && global != value) " (this game; global $global)" else "") +
+                if (restart) " [restart]" else ""
         }
     }
 
-    private fun setSetting(key: String, value: String): String {
+    /** The last game's program id, file name and own settings file (config/custom/<id>.ini). */
+    internal data class GameConfig(val programId: String, val fileName: String, val custom: File)
+
+    internal fun lastGameConfig(context: Context): GameConfig? = runCatching {
+        val path = Nx2Bridge.lastGamePath() ?: return null
+        val games = listGames(context)
+        val game = (0 until games.length()).map { games.getJSONObject(it) }
+            .firstOrNull { it.optString("path") == path } ?: return null
+        val programId = game.optString("program_id")
+        val id = programId.toLongOrNull() ?: 0L
+        val fileName = io.github.zortos293.lichii.utils.FileUtil.getFilename(Uri.parse(path))
+        val name = if (id == 0L) fileName else "0" + id.toString(16).uppercase(Locale.US)
+        val dir = io.github.zortos293.lichii.utils.DirectoryInitialization.userDirectory ?: return null
+        GameConfig(programId, fileName, File("$dir/config/custom/$name.ini"))
+    }.getOrNull()
+
+    /** scope: "game" (the last game's own settings file), "global", or "auto": the running game's
+     *  own settings when it has them, else the global ones. Eden loads a game's own settings over
+     *  the global ones at launch and then drops the per-game layer, so saving "global" while such a
+     *  game runs would write the game's values into config.ini: that is refused. */
+    private fun setSetting(context: Context, key: String, value: String, scope: String): String {
         val k = known(key) ?: return "Unknown setting key: $key (see list_settings)"
-        val perGame = runCatching { NativeConfig.isPerGameConfigLoaded() }.getOrDefault(false)
-        if (perGame && runCatching { NativeConfig.getIsSwitchable(key) }.getOrDefault(false)) {
-            NativeConfig.setGlobal(key, false)
+        val game = lastGameConfig(context)
+        val isRunning = running()
+        val gameOwn = isRunning && game?.custom?.isFile == true
+        val target = when (scope.lowercase(Locale.US)) {
+            "game" -> "game"
+            "global" -> "global"
+            else -> if (gameOwn) "game" else "global"
         }
-        val before = k.get()
-        k.set(value)
-        if (perGame) NativeConfig.savePerGameConfig() else NativeConfig.saveGlobalConfig()
         val runtime = runCatching { NativeConfig.getIsRuntimeModifiable(key) }.getOrDefault(false)
-        if (running() && runtime) runCatching { NativeLibrary.applySettings() }
-        return "$key: $before -> ${k.get()} (${if (perGame) "this game's settings" else "global settings"}); " +
-            if (runtime) "applied now" else "takes effect after restart_app"
+        if (target == "global") {
+            if (gameOwn) {
+                return "Not changed: the running game has its own settings (${game!!.custom.name}), and " +
+                    "saving the global settings now would copy its values into them. Use scope=game, or " +
+                    "exit_game first."
+            }
+            // Drop any per-game values a launch left in memory before saving config.ini.
+            if (!isRunning) runCatching { NativeConfig.reloadGlobalConfig() }
+            val before = k.get(true)
+            k.set(value)
+            NativeConfig.saveGlobalConfig()
+            if (isRunning && runtime) runCatching { NativeLibrary.applySettings() }
+            return "$key: $before -> ${k.get(true)} (global settings); " +
+                if (runtime && isRunning) "applied now" else "takes effect at the next game boot" +
+                    if (runtime) "" else " (needs restart_app)"
+        }
+        if (game == null) return "Not changed: no last game to take its own settings from (launch it first)."
+        val created = !game.custom.isFile
+        NativeConfig.initializePerGameConfig(game.programId, game.fileName)
+        try {
+            if (runCatching { NativeConfig.getIsSwitchable(key) }.getOrDefault(false)) {
+                NativeConfig.setGlobal(key, false)
+            }
+            val before = k.get(false)
+            k.set(value)
+            NativeConfig.savePerGameConfig()
+            val after = k.get(false)
+            if (isRunning && runtime) runCatching { NativeLibrary.applySettings() }
+            return "$key: $before -> $after (this game's own settings, ${game.custom.name}" +
+                (if (created) ", created" else "") + "); " +
+                if (runtime && isRunning) "applied now" else "takes effect at the next launch of the game" +
+                    if (runtime) "" else " (needs restart_app)"
+        } finally {
+            NativeConfig.unloadPerGameConfig()
+            // Without a running game, memory goes back to the global settings.
+            if (!isRunning) runCatching { NativeConfig.reloadGlobalConfig() }
+        }
+    }
+
+    // ---- GPU drivers ------------------------------------------------------------------------
+
+    private fun driverName(path: String): String {
+        if (path.isEmpty()) return "system driver"
+        val meta = GpuDriverHelper.getMetadataFromZip(File(path))
+        return (meta.name ?: "unreadable zip") + " (" + File(path).name + ")"
+    }
+
+    /** The driver_path the last game's own settings name, or null when they follow the global one. */
+    private fun gameDriverPath(context: Context): String? {
+        val game = lastGameConfig(context) ?: return null
+        if (!game.custom.isFile || running()) return null
+        NativeConfig.initializePerGameConfig(game.programId, game.fileName)
+        return try {
+            if (StringSetting.DRIVER_PATH.global) null else StringSetting.DRIVER_PATH.getString(false)
+        } finally {
+            NativeConfig.unloadPerGameConfig()
+            runCatching { NativeConfig.reloadGlobalConfig() }
+        }
+    }
+
+    private fun listDrivers(context: Context): String {
+        val out = StringBuilder()
+        val drivers = GpuDriverHelper.getDrivers()
+        out.append("stored drivers (").append(drivers.size).append("):\n")
+        for ((path, meta) in drivers) {
+            out.append("  ").append(meta.name).append(" | ").append(meta.version ?: "?").append(" | ")
+                .append(meta.description ?: "").append(" | ").append(File(path).name).append("\n")
+        }
+        if (running()) {
+            out.append("selected (settings in effect for the running game): ")
+                .append(driverName(StringSetting.DRIVER_PATH.getString(false))).append("\n")
+        } else {
+            runCatching { NativeConfig.reloadGlobalConfig() }
+            out.append("selected, global settings: ")
+                .append(driverName(StringSetting.DRIVER_PATH.getString(true))).append("\n")
+            val own = gameDriverPath(context)
+            out.append("selected, last game's own settings: ")
+                .append(if (own == null) "follows the global one" else driverName(own)).append("\n")
+        }
+        val installed = runCatching { GpuDriverHelper.installedCustomDriverData.name }.getOrNull()
+        out.append("installed for the next launch: ").append(installed ?: "system driver")
+            .append(" (a launch installs the selected one first when it differs)\n")
+        return out.toString()
+    }
+
+    /** Selects [path] ("" = system driver) globally and in the last game's own settings when those
+     *  name a driver themselves. */
+    private fun selectDriverPath(context: Context, path: String): String {
+        if (running()) return "Not changed: a game is running. exit_game first."
+        runCatching { NativeConfig.reloadGlobalConfig() }
+        val before = StringSetting.DRIVER_PATH.getString(true)
+        NativeConfig.setString(StringSetting.DRIVER_PATH.key, path)
+        NativeConfig.saveGlobalConfig()
+        val out = StringBuilder("global settings: ${driverName(before)} -> ${driverName(path)}")
+        val game = lastGameConfig(context)
+        if (game != null && game.custom.isFile) {
+            NativeConfig.initializePerGameConfig(game.programId, game.fileName)
+            try {
+                if (StringSetting.DRIVER_PATH.global) {
+                    out.append("; ${game.custom.name} follows the global one")
+                } else {
+                    val own = StringSetting.DRIVER_PATH.getString(false)
+                    NativeConfig.setString(StringSetting.DRIVER_PATH.key, path)
+                    NativeConfig.savePerGameConfig()
+                    out.append("; ${game.custom.name}: ${driverName(own)} -> ${driverName(path)}")
+                }
+            } finally {
+                NativeConfig.unloadPerGameConfig()
+                runCatching { NativeConfig.reloadGlobalConfig() }
+            }
+        }
+        out.append(". Loaded at the next game launch (shader caches are kept).")
+        return out.toString()
+    }
+
+    private fun installDriver(context: Context, build: String): String {
+        if (running()) return "Not installed: a game is running. exit_game first."
+        runCatching { GpuDriverHelper.initializeDirectories() }
+        val zip = try {
+            Nx2Updater.downloadDriver(build, File(GpuDriverHelper.driverStoragePath))
+        } catch (e: Exception) {
+            return "Not installed: ${e.message}"
+        }
+        val meta = GpuDriverHelper.getMetadataFromZip(zip)
+        if (meta.name == null) {
+            zip.delete()
+            return "Not installed: ${zip.name} has no readable meta.json"
+        }
+        if (meta.minApi > Build.VERSION.SDK_INT) {
+            zip.delete()
+            return "Not installed: ${meta.name} needs Android API ${meta.minApi}"
+        }
+        return "Stored ${meta.name} (${zip.length() / 1024} KiB, ${meta.description ?: ""}). " +
+            selectDriverPath(context, zip.path)
+    }
+
+    private fun selectDriver(context: Context, name: String): String {
+        val q = name.trim().lowercase(Locale.US)
+        if (q == "system" || q == "default") return selectDriverPath(context, "")
+        val matches = GpuDriverHelper.getDrivers().filter { (path, meta) ->
+            (meta.name ?: "").lowercase(Locale.US).contains(q) || File(path).name.lowercase(Locale.US).contains(q)
+        }
+        return when (matches.size) {
+            0 -> "No stored driver matches \"$name\" (see list_drivers)"
+            1 -> selectDriverPath(context, matches[0].first)
+            else -> "\"$name\" matches ${matches.size} drivers: " +
+                matches.joinToString { it.second.name ?: File(it.first).name } + ". Be more specific."
+        }
     }
 
     // ---- switches ---------------------------------------------------------------------------
@@ -776,35 +1179,113 @@ internal object Nx2Tools {
         return null
     }
 
-    private fun gameIntent(context: Context, path: String) =
+    internal fun gameIntent(context: Context, path: String) =
         Intent(context, EmulationActivity::class.java).apply {
             action = Intent.ACTION_VIEW
             data = Uri.parse(path)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            // Loose ExeFS games (".../exefs/main") have no file extension the game screen knows, so
+            // it can't open them from the URI ("No game found"). Hand it the cached Game, as the game
+            // list does.
+            if (path.startsWith("/")) cachedGame(context, path)?.let { putExtra("game", it) }
         }
+
+    private fun cachedGame(context: Context, path: String): io.github.zortos293.lichii.model.Game? {
+        val stored = PreferenceManager.getDefaultSharedPreferences(context)
+            .getStringSet(GameHelper.KEY_GAMES, emptySet()) ?: emptySet()
+        for (entry in stored) {
+            val game = runCatching {
+                kotlinx.serialization.json.Json.decodeFromString(
+                    io.github.zortos293.lichii.model.Game.serializer(), entry)
+            }.getOrNull() ?: continue
+            if (game.path == path) return game
+        }
+        return null
+    }
 
     private fun launchGame(context: Context, query: String): String {
         val game = findGame(context, query) ?: return "No game matches \"$query\" (see list_games)"
-        context.startActivity(gameIntent(context, game.getString("path")))
+        Nx2BackgroundStart.startActivity(context, gameIntent(context, game.getString("path")))
         Nx2Bridge.rememberGame(game.getString("path"))
-        return "Launching ${game.optString("title")}"
+        keepGameInFront(context)
+        // Android sometimes drops a start while Eden sits in the background; then restart Eden
+        // from the Claude connection's process with this game (that start goes through).
+        Thread({
+            Thread.sleep(8000)
+            if (!running() && !Nx2Bridge.gameScreenResumed) {
+                runCatching { io.github.zortos293.lichii.utils.Log.warning(
+                    "[NX2_LIFECYCLE] Lab: launch did not open the game screen; restarting Eden with the game") }
+                restartApp(context, true)
+            }
+        }, "NX2-LaunchCheck").apply { isDaemon = true }.start()
+        return "Launching ${game.optString("title")}" +
+            (if (Nx2BackgroundStart.allowed(context)) "" else " (start_from_background: " +
+                Nx2BackgroundStart.describe(context) + ")")
     }
+
+    /** After a launch: if the game screen is not in front 3, 6, 10 and 15 s later, bring Eden's
+     *  task with it to the front again (the game screen was seen paused ~30 ms after a launch,
+     *  never resumed, and the game stopped drawing). */
+    internal fun keepGameInFront(context: Context) {
+        Thread({
+            for (delay in longArrayOf(3000, 3000, 4000, 5000)) {
+                Thread.sleep(delay)
+                if (Nx2Bridge.gameScreenResumed) continue
+                val front = Nx2Bridge.recentForegroundApps(context, 10_000)
+                runCatching { io.github.zortos293.lichii.utils.Log.warning(
+                    "[NX2_LIFECYCLE] Lab: screens that came to the front: $front") }
+                val moved = bringGameToFront(context)
+                Nx2Bridge.noteGameScreen("lab: not in front, moveToFront=$moved")
+                runCatching { io.github.zortos293.lichii.utils.Log.warning(
+                    "[NX2_LIFECYCLE] Lab: game screen not in front after a launch; moveToFront=$moved") }
+            }
+        }, "NX2-KeepFront").apply { isDaemon = true }.start()
+    }
+
+    /** Brings Eden's task that holds the game screen to the front. */
+    internal fun bringGameToFront(context: Context): String = Nx2BackgroundStart.bringToFront(context)
 
     private fun restartApp(context: Context, relaunch: Boolean): String {
         val path = Nx2Bridge.lastGamePath()
-        val target = if (relaunch && path != null) gameIntent(context, path)
-        else context.packageManager.getLaunchIntentForPackage(context.packageName)
-            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            ?: return "No launch intent"
+        Nx2Bridge.pendingLaunchFile(context).delete()
         // Stop the game the normal way first (saves and caches are flushed), then restart.
         if (running()) {
             runCatching { NativeLibrary.stopEmulation() }
             val deadline = System.currentTimeMillis() + 8000
             while (running() && System.currentTimeMillis() < deadline) Thread.sleep(100)
         }
-        Nx2RestartActivity.restart(context, target, Process.myPid())
-        return "Restarting Eden" + (if (relaunch && path != null) " and the last game" else "") +
+        val withGame = relaunch && path != null
+        val handedOver = runCatching {
+            context.startService(Intent(context, Nx2FrontService::class.java)
+                .setAction(Nx2FrontService.ACTION_RESTART_EDEN)
+                .putExtra(Nx2FrontService.EXTRA_PID, Process.myPid())
+                .putExtra(Nx2FrontService.EXTRA_WITH_GAME, withGame))
+        }.isSuccess
+        if (handedOver) {
+            // The Claude connection's process starts Eden again once this process is gone.
+            Thread({
+                Thread.sleep(700)
+                Process.killProcess(Process.myPid())
+            }, "NX2-Restart").apply { isDaemon = true }.start()
+        } else {
+            val target = context.packageManager.getLaunchIntentForPackage(context.packageName)
+                ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ?: return "No launch intent"
+            if (withGame) runCatching { Nx2Bridge.pendingLaunchFile(context).apply { parentFile?.mkdirs() }.writeText(path!!) }
+            Nx2RestartActivity.restart(context, target, Process.myPid())
+        }
+        return "Restarting Eden" + (if (withGame) " and the last game" else "") +
             ". The connector is back in about 10 s; the game needs longer to boot."
+    }
+
+    /** Stops emulation; EmulationActivity.onEmulationStopped(0) finishes back to the game list. */
+    private fun exitGame(): String {
+        if (!running()) return "No game running"
+        runCatching { NativeLibrary.stopEmulation() }.onFailure { return "Could not stop: ${it.message}" }
+        val deadline = System.currentTimeMillis() + 10000
+        while (running() && System.currentTimeMillis() < deadline) Thread.sleep(100)
+        return if (running()) "Asked the game to stop; it is still shutting down"
+        else "Exited the game; Eden is at its game list"
     }
 
     private fun pause(paused: Boolean): String {
@@ -903,8 +1384,8 @@ internal object Nx2Tools {
         else summary.append(String.format(Locale.US, "fps median %.1f, lowest %.1f; worst frame %d ms; ",
             sorted[sorted.size / 2], sorted.first(), worstMs))
         summary.append("shaders building in $shaderSeconds s; no frames in $silent s.\n")
-        val memory = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
-        summary.append("memory ${memory.totalPss / 1024} MiB")
+        val rssKib = io.github.zortos293.lichii.utils.Nx2FlightRecorder.procStatusKib()["VmRSS"] ?: -1024L
+        summary.append("memory (RSS) ${rssKib / 1024} MiB")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             summary.append(", thermal status ")
                 .append(context.getSystemService(PowerManager::class.java)?.currentThermalStatus ?: -1)
@@ -1126,6 +1607,65 @@ internal object Nx2Tools {
                 (info.description?.let { "  ($it)" } ?: "")
         }
     }
+
+    /** The newest native crash's tombstone (protobuf) from ApplicationExitInfo, as its readable
+     *  strings: abort message, thread names, mapped files and function names. */
+    private fun tombstone(context: Context): String = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return "Needs Android 12"
+        val manager = context.getSystemService(ActivityManager::class.java)
+        val info = manager.getHistoricalProcessExitReasons(context.packageName, 0, 16)
+            .firstOrNull { it.reason == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE }
+            ?: return "No native crash on record"
+        val bytes = info.traceInputStream?.use { it.readBytes() } ?: return "No crash report kept for it"
+        val format = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        val strings = ArrayList<String>()
+        val run = StringBuilder()
+        for (b in bytes) {
+            val c = b.toInt() and 0xff
+            if (c in 0x20..0x7e) run.append(c.toChar()) else {
+                if (run.length >= 5) strings.add(run.toString())
+                run.setLength(0)
+            }
+        }
+        if (run.length >= 5) strings.add(run.toString())
+        // Keep the head (abort message, signal, thread) and function names; drop long path noise.
+        val kept = strings.filterIndexed { index, s -> index < 60 || !s.startsWith("/") }.take(400)
+        "Crash report of ${format.format(java.util.Date(info.timestamp))} (${bytes.size} bytes):\n" +
+            kept.joinToString("\n")
+    }.getOrElse { "Crash report not readable: ${it.javaClass.simpleName}: ${it.message}" }
+
+    /** The newest ANR's trace (plain text kept by Android for the app's own exits, Android 11+):
+     *  the header and the main thread first, then the other threads, cut to ~400 lines. */
+    private fun anrTrace(context: Context): String = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return "Needs Android 11"
+        val manager = context.getSystemService(ActivityManager::class.java)
+        val info = manager.getHistoricalProcessExitReasons(context.packageName, 0, 32)
+            .firstOrNull { it.reason == android.app.ApplicationExitInfo.REASON_ANR }
+            ?: return "No ANR on record"
+        val text = info.traceInputStream?.use { it.readBytes().toString(Charsets.UTF_8) }
+            ?: return "No ANR trace kept for it"
+        val format = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        val lines = text.lines()
+        val main = lines.indexOfFirst { it.startsWith("\"main\"") }
+        val ordered = if (main < 0) lines else {
+            val end = (main + 1 until lines.size).firstOrNull { lines[it].isBlank() } ?: lines.size
+            lines.subList(0, minOf(main, 40)) + lines.subList(main, end) + listOf("") +
+                lines.subList(minOf(main, 40), main) + lines.subList(end, lines.size)
+        }
+        "ANR of ${format.format(java.util.Date(info.timestamp))} (${info.description ?: "no description"}, " +
+            "${lines.size} lines):\n" + ordered.take(400).joinToString("\n")
+    }.getOrElse { "ANR trace not readable: ${it.javaClass.simpleName}: ${it.message}" }
+
+    /** logcat lines of Eden's own processes (an app may read its own UID's lines). */
+    private fun readLogcat(pattern: String, maxLines: Int): String = runCatching {
+        val process = ProcessBuilder("logcat", "-d", "-v", "time", "-t", "8000")
+            .redirectErrorStream(true).start()
+        val lines = process.inputStream.bufferedReader().readLines()
+        process.waitFor(5, TimeUnit.SECONDS)
+        val regex = if (pattern.isEmpty()) null else Regex(pattern, RegexOption.IGNORE_CASE)
+        val matched = if (regex == null) lines else lines.filter { regex.containsMatchIn(it) }
+        if (matched.isEmpty()) "(no matching lines in ${lines.size})" else matched.takeLast(maxLines).joinToString("\n")
+    }.getOrElse { "logcat failed: ${it.javaClass.simpleName}: ${it.message}" }
 
     // ---- recent frames and marks ------------------------------------------------------------
 

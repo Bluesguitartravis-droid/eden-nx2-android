@@ -18,12 +18,10 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import io.github.zortos293.lichii.R
-import io.github.zortos293.lichii.activities.EmulationActivity
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -72,9 +70,41 @@ class Nx2FrontService : Service() {
         } catch (error: Exception) {
             Log.w(TAG, "Claude connection could not stay in the foreground", error)
         }
+        Nx2LabBadge.show(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Starts handed over by Eden's main process (Nx2BackgroundStart): this process owns the
+        // visible Lab badge, which is what Android checks before a start from the background.
+        if (intent?.action == ACTION_RESTART_EDEN) {
+            // restart_app: Eden's main process ends itself; start it again from here once it is
+            // gone (a start while Eden's old process sits in the background is dropped by Android).
+            val pid = intent.getIntExtra(EXTRA_PID, -1)
+            val withGame = intent.getBooleanExtra(EXTRA_WITH_GAME, false)
+            pool.execute {
+                val deadline = System.currentTimeMillis() + 10_000
+                while (pid > 0 && File("/proc/$pid").exists() && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(100)
+                }
+                Thread.sleep(300)
+                Log.i(TAG, "restart_app from the Lab process: " + startEden(withGame, null))
+            }
+            if (token.isNotEmpty() && secret.isNotEmpty()) return START_REDELIVER_INTENT
+        }
+        if (intent?.action == ACTION_START_SCREEN || intent?.action == ACTION_BRING_TO_FRONT) {
+            Nx2LabBadge.show(this)
+            val bring = intent.action == ACTION_BRING_TO_FRONT
+            @Suppress("DEPRECATION")
+            val target = intent.getParcelableExtra<Intent>(EXTRA_SCREEN)
+            android.os.Handler(mainLooper).postDelayed({
+                val result = runCatching {
+                    if (bring) Nx2BackgroundStart.bringToFront(this)
+                    else { target?.let { startActivity(it) }; "started" }
+                }.getOrElse { "failed: ${it.message}" }
+                Log.i(TAG, "Lab start from the badge process (${intent.action}): $result")
+            }, 200)
+            if (token.isNotEmpty() && secret.isNotEmpty()) return START_REDELIVER_INTENT
+        }
         intent?.getStringExtra(EXTRA_TOKEN)?.let { token = it }
         intent?.getStringExtra(EXTRA_SECRET)?.let { secret = it }
         if (token.isEmpty() || secret.isEmpty()) {
@@ -84,12 +114,14 @@ class Nx2FrontService : Service() {
             if (secret.isEmpty()) secret = prefs.getString(KEY_SECRET, "") ?: ""
         }
         startServer()
+        Nx2LabBadge.show(this)
         if (intent?.getBooleanExtra(EXTRA_RESTART_TUNNEL, false) == true) Nx2Tunnel.stop()
         Nx2Tunnel.start(this, token, Nx2Bridge.PORT)
         return START_REDELIVER_INTENT
     }
 
     override fun onDestroy() {
+        Nx2LabBadge.hide(this)
         Nx2Tunnel.stop()
         runCatching { server?.close() }
         server = null
@@ -295,15 +327,14 @@ class Nx2FrontService : Service() {
             else -> null
         }
         val target = if (path != null) {
-            Intent(this, EmulationActivity::class.java).apply {
-                action = Intent.ACTION_VIEW
-                data = Uri.parse(path)
-            }
+            // Same intent as the Lab's launch_game (carries the cached Game for ExeFS folder games).
+            Nx2Tools.gameIntent(this, path)
         } else {
             packageManager.getLaunchIntentForPackage(packageName) ?: return "No launch intent"
         }
         target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { startActivity(target) }
+        Nx2LabBadge.show(this)
+        runCatching { Nx2BackgroundStart.startActivity(this, target) }
         postStartNotification(target)
         val started = waitForBackend(25_000)
         if (started) cancelStartNotification()
@@ -353,6 +384,12 @@ class Nx2FrontService : Service() {
         private const val KEY_TOKEN = "ngrok_token"
         private const val KEY_SECRET = "secret"
         private const val EXTRA_TOKEN = "nx2_token"
+        const val ACTION_START_SCREEN = "io.github.zortos293.lichii.nx2.START_SCREEN"
+        const val ACTION_BRING_TO_FRONT = "io.github.zortos293.lichii.nx2.BRING_TO_FRONT"
+        const val EXTRA_SCREEN = "nx2_screen"
+        const val ACTION_RESTART_EDEN = "io.github.zortos293.lichii.nx2.RESTART_EDEN"
+        const val EXTRA_PID = "nx2_pid"
+        const val EXTRA_WITH_GAME = "nx2_with_game"
         private const val EXTRA_SECRET = "nx2_secret"
         private const val EXTRA_RESTART_TUNNEL = "nx2_restart_tunnel"
         private val PROTOCOLS = listOf("2025-06-18", "2025-03-26", "2024-11-05")

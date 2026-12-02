@@ -28,7 +28,7 @@ class Nx2RestartActivity : Activity() {
                     handler.postDelayed(this, 100)
                     return
                 }
-                if (target != null) runCatching { startActivity(target) }
+                if (target != null) runCatching { Nx2BackgroundStart.startActivity(this@Nx2RestartActivity, target) }
                 finish()
                 handler.postDelayed({ Process.killProcess(Process.myPid()) }, 500)
             }
@@ -41,7 +41,7 @@ class Nx2RestartActivity : Activity() {
         private const val EXTRA_TARGET = "nx2_target"
 
         fun restart(context: Context, target: Intent, pid: Int) {
-            context.startActivity(Intent(context, Nx2RestartActivity::class.java).apply {
+            Nx2BackgroundStart.startActivity(context, Intent(context, Nx2RestartActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
                 putExtra(EXTRA_PID, pid)
                 putExtra(EXTRA_TARGET, target)

@@ -1,0 +1,139 @@
+name: Build Turnip NX2 driver
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ claude/lichii-test ]
+    paths:
+      - ".github/workflows/turnip-build.yml"
+      - "turnip/**"
+
+permissions:
+  contents: write
+
+jobs:
+  turnip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build unzip flex bison git perl python3-pip glslang-tools curl zip
+          pip3 install --break-system-packages meson mako
+
+      - name: Fetch the A8xx recipe
+        run: |
+          set -euo pipefail
+          source turnip/config.env
+          git init -q recipe
+          git -C recipe remote add origin https://github.com/StevenMXZ/Adreno-Tools-Drivers.git
+          git -C recipe fetch -q --depth=1 origin "$RECIPE_COMMIT"
+          git -C recipe checkout -q --detach FETCH_HEAD
+          # Our patches are applied after the recipe's own, before the build.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("recipe/build_turnip.sh")
+          t = p.read_text()
+          old = "    apply_android_ndk_fixes\n    build_android\n"
+          new = ('    apply_android_ndk_fixes\n'
+                 '    for nx2_patch in "$NX2_PATCH_DIR"/*.patch; do\n'
+                 '        [ -e "$nx2_patch" ] || continue\n'
+                 '        log "NX2 patch: $(basename "$nx2_patch")"\n'
+                 '        git apply --check "$nx2_patch"\n'
+                 '        git apply "$nx2_patch"\n'
+                 '    done\n'
+                 '    for nx2_script in "$NX2_PATCH_DIR"/*.py; do\n'
+                 '        [ -e "$nx2_script" ] || continue\n'
+                 '        log "NX2 script: $(basename "$nx2_script")"\n'
+                 '        python3 -B "$nx2_script"\n'
+                 '    done\n'
+                 '    git rev-parse HEAD > "$WORKDIR/mesa_commit.txt"\n'
+                 '    build_android\n')
+          assert t.count(old) == 1
+          t = t.replace(old, new)
+          # Mesa hides extensions Android's list does not name (android-strict, on by default):
+          # VK_EXT_mesh_shader, VK_EXT_memory_budget, ... An emulator wants them.
+          opt = "        -Dandroid-libbacktrace=disabled\n"
+          assert t.count(opt) == 1
+          t = t.replace(opt, "        -Dandroid-libbacktrace=disabled \\\n        -Dandroid-strict=false\n")
+          p.write_text(t)
+          PY
+
+      - name: Build driver
+        run: |
+          set -euo pipefail
+          source turnip/config.env
+          export MESA_COMMIT
+          export NX2_PATCH_DIR="$GITHUB_WORKSPACE/turnip/patches"
+          bash recipe/build_turnip.sh
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          source turnip/config.env
+          mesa=$(cat recipe/turnip_workdir/mesa_commit.txt)
+          mkdir -p dist pkg
+          unzip -q recipe/turnip_workdir/Turnip_*.zip -d pkg
+          python3 - "$mesa" "$NX2_TURNIP_BUILD" "$RECIPE_COMMIT" <<'PY'
+          import json, sys
+          from pathlib import Path
+          mesa, build, recipe = sys.argv[1:]
+          p = Path("pkg/meta.json")
+          meta = json.loads(p.read_text())
+          meta["name"] = f"Turnip NX2 {build}"
+          meta["description"] = f"Mesa {mesa[:12]} + A8xx recipe {recipe[:9]} + eden-nx2-android patches"
+          meta["author"] = "eden-nx2-android (recipe: StevenMXZ and contributors)"
+          meta["packageVersion"] = build
+          p.write_text(json.dumps(meta, indent=2) + "\n")
+          print(p.read_text())
+          PY
+          (cd pkg && zip -9 -q "../dist/Turnip_NX2_${NX2_TURNIP_BUILD}.zip" libvulkan_freedreno.so meta.json)
+          unzip -tq "dist/Turnip_NX2_${NX2_TURNIP_BUILD}.zip"
+          ls -l dist
+          echo "MESA=$mesa" >> "$GITHUB_ENV"
+          echo "NX2_TURNIP_BUILD=$NX2_TURNIP_BUILD" >> "$GITHUB_ENV"
+          echo "RECIPE_COMMIT=$RECIPE_COMMIT" >> "$GITHUB_ENV"
+
+      - name: Patched Mesa sources for reading (freedreno common, ir3, turnip)
+        if: always()
+        run: |
+          cd recipe/turnip_workdir/mesa
+          tar czf "$GITHUB_WORKSPACE/mesa-freedreno-src.tar.gz" meson.options meson.build src/vulkan/runtime src/vulkan/util src/freedreno/common src/freedreno/vulkan src/freedreno/ir3 src/freedreno/registers/adreno/*.xml build-android-aarch64/meson-logs/meson-log.txt 2>/dev/null || true
+          ls -l "$GITHUB_WORKSPACE/mesa-freedreno-src.tar.gz"
+
+      - name: Push the patched freedreno sources to the turnip-mesa-src branch (for reading)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir src-branch && cd src-branch
+          tar xzf "$GITHUB_WORKSPACE/mesa-freedreno-src.tar.gz"
+          git init -q -b turnip-mesa-src
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Patched Mesa freedreno sources of Turnip NX2 (run ${GITHUB_RUN_ID})"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" turnip-mesa-src
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: turnip-nx2
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="turnip-nx2-${NX2_TURNIP_BUILD}"
+          gh release delete "$TAG" --cleanup-tag --yes -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+          gh release create "$TAG" dist/*.zip -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "Turnip NX2 ${NX2_TURNIP_BUILD}" \
+            --notes "Turnip (Mesa ${MESA:0:12}) for Adreno 8xx, built with the A8xx recipe of StevenMXZ/Adreno-Tools-Drivers (${RECIPE_COMMIT:0:9}, GPL-3.0) plus the patches in turnip/patches. Test build: install in Eden under GPU driver."

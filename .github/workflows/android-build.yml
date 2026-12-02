@@ -628,6 +628,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-fg-flow-level.py upstream
 
+      - name: In-game quick settings 20 FPS cap switch
+        shell: bash
+        run: python3 scripts/apply-nx2-fps-cap-toggle.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

@@ -273,6 +273,27 @@ patch(cache, '''        // Mesh packing check (scripts/apply-nx2-mesh-pack-check
             bool packable{pack_enabled && !has_task && mesh.workgroup_size[0] == 32 &&
                           mesh.workgroup_size[1] == 1 && mesh.workgroup_size[2] == 1 &&
                           mesh.shared_memory_size == 0};
+            // Both halves' workgroup arrays must fit the device's shared memory (build 306):
+            // Ocarina's 128-vertex x 25-line and 160 x 24 programs need ~34-40 KB packed on a
+            // 32 KB Adreno, and compiling them corrupted memory (crashes at boot or ~2 min in).
+            static std::atomic<u32> too_big_programs{};
+            if (packable) {
+                const Shader::MeshInfo& info{mesh.mesh};
+                const u32 vertex_lines{static_cast<u32>(info.vertex_lines.size())};
+                const u32 primitive_lines{static_cast<u32>(info.primitive_lines.size())};
+                const u32 attribute_words{(std::max)(
+                    (info.max_vertices + 31U) / 32U * vertex_lines * 32U +
+                        (info.max_primitives + 31U) / 32U * primitive_lines * 32U,
+                    1U)};
+                const u32 map_words{4U + info.PrimitiveVertices() * info.max_primitives};
+                const u32 payload_words{(std::max)(info.payload_words, 1U)};
+                const u64 one_bytes{4ULL * (attribute_words + map_words + payload_words + 2U)};
+                const u64 limit{device.GetMaxComputeSharedMemorySize()};
+                if (2 * one_bytes + 1024 > limit) {
+                    packable = false;
+                    too_big_programs.fetch_add(1);
+                }
+            }
             u32 depth{};
             for (const Shader::IR::AbstractSyntaxNode& node : mesh.syntax_list) {
                 if (!packable) {
@@ -325,8 +346,8 @@ patch(cache, '''        // Mesh packing check (scripts/apply-nx2-mesh-pack-check
             if (total % 16 == 0) {
                 LOG_INFO(Render_Vulkan,
                          "Mesh pack: {} of {} emulated mesh programs packed two workgroups to "
-                         "one (EDEN_NX2_MESH_PACK=1 turns it on)",
-                         packed, total);
+                         "one, {} too big for shared memory (EDEN_NX2_MESH_PACK=1 turns it on)",
+                         packed, total, too_big_programs.load());
             }
         }
         // Mesh packing check (scripts/apply-nx2-mesh-pack-check.py): log only.''')

@@ -650,6 +650,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-fewer-syscalls.py upstream
 
+      - name: ADPF keeps living threads across game sessions (EDEN_NX2_ADPF_KEEP)
+        shell: bash
+        run: python3 scripts/apply-nx2-adpf-keep-threads.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

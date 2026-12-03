@@ -638,6 +638,14 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-android-sampler.py upstream
 
+      - name: Dynarmic ARM64 fast block lookup (EDEN_NX2_JIT_FAST_LOOKUP)
+        shell: bash
+        run: python3 scripts/apply-nx2-dynarmic-fast-lookup.py upstream
+
+      - name: Fewer system calls (snapshot pause, dispatch cadence)
+        shell: bash
+        run: python3 scripts/apply-nx2-fewer-syscalls.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

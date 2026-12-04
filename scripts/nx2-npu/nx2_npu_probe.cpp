@@ -109,14 +109,32 @@ void Run() {
     LOG_INFO(HW_GPU, "NX2_NPU libcdsprpc.so: {}", cdsp ? "loaded" : dlerror());
     if (cdsp) {
         using Control = int (*)(uint32_t, void*, uint32_t);
-        if (auto control = reinterpret_cast<Control>(dlsym(cdsp, "remote_handle_control"))) {
-            // DSPRPC_CONTROL_UNSIGNED_MODULE for the CDSP (domain 3)
+        // remote.h: remote_handle_control(DSPRPC_GET_DSP_INFO = 2, remote_dsp_capability) asks the
+        // DSP what it supports; attribute 0 = DOMAIN_SUPPORT, 1 = UNSIGNED_PD_SUPPORT,
+        // 5 = ARCH_VER (CDSP = domain 3).
+        if (auto handle_control = reinterpret_cast<Control>(dlsym(cdsp, "remote_handle_control"))) {
+            for (const uint32_t attribute : {0U, 1U, 5U}) {
+                struct {
+                    uint32_t domain;
+                    uint32_t attribute_id;
+                    uint32_t capability;
+                } info{3U, attribute, 0xFFFFFFFFU};
+                const int rc = handle_control(2U, &info, sizeof(info));
+                LOG_INFO(HW_GPU, "NX2_NPU DSP info attribute {}: rc={} capability={:#x}", attribute, rc,
+                         info.capability);
+            }
+        }
+        // remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE = 2,
+        //                        remote_rpc_control_unsigned_module{domain, enable})
+        if (auto session_control = reinterpret_cast<Control>(dlsym(cdsp, "remote_session_control"))) {
             struct {
-                uint32_t domain;
-                uint32_t enable;
-            } request{3U, 1U};
-            LOG_INFO(HW_GPU, "NX2_NPU unsigned process domain request: rc={}",
-                     control(4U, &request, sizeof(request)));
+                int domain;
+                int enable;
+            } request{3, 1};
+            LOG_INFO(HW_GPU, "NX2_NPU unsigned process domain request (session control): rc={}",
+                     session_control(2U, &request, sizeof(request)));
+        } else {
+            LOG_INFO(HW_GPU, "NX2_NPU remote_session_control missing");
         }
     }
 

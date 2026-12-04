@@ -56,11 +56,10 @@ sub("""        if (info.native_global_bounds) {
             // access may return any word of the buffer for an out-of-range index, not 0 (the
             // equipment menu's Link model read garbage and drew nothing). The 32-bit offset of an
             // address up to 2 GiB below the base has its top bit set.
-            const Id base{base_address(index)};
-            const Id offset{OpISub(U32[1], OpUConvert(U32[1], addr), OpUConvert(U32[1], base))};
-            const Id above{OpULessThan(U1, offset, Const(0x80000000U))};
-            Route single{std::move(candidates),
-                         OpSelect(U32[1], above, Const(index), Const(~0U)), base};
+            // Build 328: without a branch (319 routed to ~0 below the base, which made every
+            // load a real branch: bf5b5d00 went back to 3,385 instructions and spills). The load
+            // itself selects index 0 and the fallback when the address is below the base.
+            Route single{std::move(candidates), Const(index), base_address(index)};
             single.nx2_lo32 = true;
             return single;
         }
@@ -86,6 +85,28 @@ sub("""            const Id ssbo_offset{OpUConvert(U32[1], OpISub(U64, addr, rou
                 nx2_lo32 ? OpISub(U32[1], OpUConvert(U32[1], addr), OpUConvert(U32[1], route_base))
                          : OpUConvert(U32[1], OpISub(U64, addr, route_base))};
             const Id ssbo_index{OpShiftRightLogical(U32[1], ssbo_offset, Const(shift))};""")
+
+# 5. A lo32 load has no branch: below the base it reads element 0 and returns the fallback.
+sub("""        Id value{fallback};
+        Id predecessor{header_label};
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const Id routed{OpIEqual(U1, route, Const(candidates[i]))};""",
+"""        if (nx2_lo32 && has_value && candidates.size() == 1) {
+            const Id ssbo_id{ssbos[candidates[0]].*ssbo_member};
+            const Id offset{
+                OpISub(U32[1], OpUConvert(U32[1], addr), OpUConvert(U32[1], route_base))};
+            // The 32-bit offset of an address up to 2 GiB below the base has its top bit set.
+            const Id above{OpULessThan(U1, offset, Const(0x80000000U))};
+            const Id ssbo_index{
+                OpSelect(U32[1], above, OpShiftRightLogical(U32[1], offset, Const(shift)), zero)};
+            const Id result{
+                callback(element(type_def.element, ssbo_id, ssbo_index), ssbo_id, ssbo_index)};
+            return OpSelect(result_type, above, result, fallback);
+        }
+        Id value{fallback};
+        Id predecessor{header_label};
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const Id routed{OpIEqual(U1, route, Const(candidates[i]))};""")
 
 path.write_text(text)
 print("apply-nx2-gmem-lo32: applied")

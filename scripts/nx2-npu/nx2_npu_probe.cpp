@@ -120,7 +120,8 @@ void Run() {
         }
         // Can this process open the FastRPC device nodes at all (permissions on this ROM)?
         for (const char* node : {"/dev/fastrpc-cdsp", "/dev/fastrpc-cdsp-secure", "/dev/fastrpc-adsp",
-                                 "/dev/fastrpc-adsp-secure", "/dev/fastrpc-cdsp1"}) {
+                                 "/dev/fastrpc-adsp-secure", "/dev/fastrpc-cdsp1", "/dev/adsprpc-smd",
+                                 "/dev/adsprpc-smd-secure", "/dev/fastrpc-cdsp1-secure"}) {
             struct stat st{};
             const int stat_rc = ::stat(node, &st);
             const int stat_errno = errno;
@@ -213,18 +214,24 @@ void Run() {
         return;
     }
 
-    QnnHtpDevice_CustomConfig_t pd{};
-    pd.option = QNN_HTP_DEVICE_CONFIG_OPTION_SIGNEDPD;
-    pd.useSignedProcessDomain.deviceId = 0;
-    pd.useSignedProcessDomain.useSignedProcessDomain = false;
-    QnnDevice_Config_t device_config{};
-    device_config.option = QNN_DEVICE_CONFIG_OPTION_CUSTOM;
-    device_config.customConfig = &pd;
-    const QnnDevice_Config_t* device_configs[] = {&device_config, nullptr};
     Qnn_DeviceHandle_t device = nullptr;
-    t = Clock::now();
-    rc = q->deviceCreate(logger, device_configs, &device);
-    LOG_INFO(HW_GPU, "NX2_NPU deviceCreate (unsigned PD) rc={:#x} in {:.1f} ms", static_cast<u64>(rc), MsSince(t));
+    for (uint32_t device_id = 0; device_id < 4 && !device; ++device_id) {
+        QnnHtpDevice_CustomConfig_t pd{};
+        pd.option = QNN_HTP_DEVICE_CONFIG_OPTION_SIGNEDPD;
+        pd.useSignedProcessDomain.deviceId = device_id;
+        pd.useSignedProcessDomain.useSignedProcessDomain = false;
+        QnnDevice_Config_t device_config{};
+        device_config.option = QNN_DEVICE_CONFIG_OPTION_CUSTOM;
+        device_config.customConfig = &pd;
+        const QnnDevice_Config_t* device_configs[] = {&device_config, nullptr};
+        t = Clock::now();
+        rc = q->deviceCreate(logger, device_configs, &device);
+        LOG_INFO(HW_GPU, "NX2_NPU deviceCreate (unsigned PD, device {}) rc={:#x} in {:.1f} ms", device_id,
+                 static_cast<u64>(rc), MsSince(t));
+        if (rc != QNN_SUCCESS_CODE) {
+            device = nullptr;
+        }
+    }
     if (rc != QNN_SUCCESS_CODE || !device) {
         device = nullptr;
         t = Clock::now();

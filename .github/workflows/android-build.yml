@@ -658,6 +658,30 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-dynarmic-inline-exclusive.py upstream
 
+      - name: NPU probe (EDEN_NX2_NPU_PROBE) with Qualcomm's QNN HTP runtime from QAIRT
+        shell: bash
+        run: |
+          set -euo pipefail
+          QAIRT_VERSION=2.47.0.260601
+          mkdir -p "$RUNNER_TEMP/qairt" && cd "$RUNNER_TEMP/qairt"
+          curl -fL --retry 3 --retry-delay 10 -o qairt.zip \
+            "https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/${QAIRT_VERSION}/v${QAIRT_VERSION}.zip"
+          ls -la qairt.zip
+          unzip -q qairt.zip '*/lib/aarch64-android/libQnnHtp.so' '*/lib/aarch64-android/libQnnHtpV79Stub.so' \
+            '*/lib/aarch64-android/libQnnSystem.so' '*/lib/hexagon-v79/unsigned/libQnnHtpV79Skel.so' \
+            '*LICENSE*' '*NOTICE*' || true
+          rm -f qairt.zip
+          mkdir -p libs
+          for f in libQnnHtp.so libQnnHtpV79Stub.so libQnnSystem.so libQnnHtpV79Skel.so; do
+            src="$(find . -path ./libs -prune -o -name "$f" -print | head -n1)"
+            test -n "$src" || { echo "missing $f"; exit 1; }
+            cp "$src" libs/
+          done
+          ls -la libs
+          find . -iname '*licen*' -o -iname '*notice*' | head
+          cd "$GITHUB_WORKSPACE"
+          python3 scripts/apply-nx2-npu-probe.py upstream "$RUNNER_TEMP/qairt/libs"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

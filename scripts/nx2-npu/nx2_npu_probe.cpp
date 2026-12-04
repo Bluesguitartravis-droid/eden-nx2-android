@@ -24,7 +24,10 @@
 #if defined(__ANDROID__) && defined(__aarch64__)
 
 #include <android/dlext.h>
+#include <cerrno>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "common/nx2_qnn_abi.h"
@@ -112,16 +115,36 @@ void Run() {
         // remote.h: remote_handle_control(DSPRPC_GET_DSP_INFO = 2, remote_dsp_capability) asks the
         // DSP what it supports; attribute 0 = DOMAIN_SUPPORT, 1 = UNSIGNED_PD_SUPPORT,
         // 5 = ARCH_VER (CDSP = domain 3).
+        if (Dl_info where{}; dladdr(dlsym(cdsp, "remote_handle_control"), &where) && where.dli_fname) {
+            LOG_INFO(HW_GPU, "NX2_NPU libcdsprpc.so is {}", where.dli_fname);
+        }
+        // Can this process open the FastRPC device nodes at all (permissions on this ROM)?
+        for (const char* node : {"/dev/fastrpc-cdsp", "/dev/fastrpc-cdsp-secure", "/dev/fastrpc-adsp",
+                                 "/dev/fastrpc-adsp-secure", "/dev/fastrpc-cdsp1"}) {
+            struct stat st{};
+            const int stat_rc = ::stat(node, &st);
+            const int stat_errno = errno;
+            const int fd = ::open(node, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            const int open_errno = errno;
+            LOG_INFO(HW_GPU, "NX2_NPU {}: stat {} (mode {:o} uid {} gid {}), open {}", node,
+                     stat_rc == 0 ? "ok" : std::strerror(stat_errno), st.st_mode & 07777, st.st_uid,
+                     st.st_gid, fd >= 0 ? "ok" : std::strerror(open_errno));
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
         if (auto handle_control = reinterpret_cast<Control>(dlsym(cdsp, "remote_handle_control"))) {
-            for (const uint32_t attribute : {0U, 1U, 5U}) {
-                struct {
-                    uint32_t domain;
-                    uint32_t attribute_id;
-                    uint32_t capability;
-                } info{3U, attribute, 0xFFFFFFFFU};
-                const int rc = handle_control(2U, &info, sizeof(info));
-                LOG_INFO(HW_GPU, "NX2_NPU DSP info attribute {}: rc={} capability={:#x}", attribute, rc,
-                         info.capability);
+            for (uint32_t domain = 0; domain < 6; ++domain) {
+                for (const uint32_t attribute : {0U, 1U}) {
+                    struct {
+                        uint32_t domain;
+                        uint32_t attribute_id;
+                        uint32_t capability;
+                    } info{domain, attribute, 0xFFFFFFFFU};
+                    const int rc = handle_control(2U, &info, sizeof(info));
+                    LOG_INFO(HW_GPU, "NX2_NPU DSP info domain {} attribute {}: rc={} capability={:#x}",
+                             domain, attribute, rc, info.capability);
+                }
             }
         }
         // remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE = 2,

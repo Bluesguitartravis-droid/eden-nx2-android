@@ -49,13 +49,20 @@ std::string OwnLibraryDir() {
 }
 
 struct android_namespace_t* SphalNamespace() {
+    // Ask the platform library itself: RTLD_DEFAULT finds Eden's own symbol of that name first
+    // (libadrenotools keeps a function pointer called android_get_exported_namespace), and
+    // calling that data crashed build 321.
     using GetExported = struct android_namespace_t* (*)(const char*);
-    auto get = reinterpret_cast<GetExported>(dlsym(RTLD_DEFAULT, "android_get_exported_namespace"));
-    if (!get) {
-        if (void* const dl = dlopen("libdl_android.so", RTLD_NOW | RTLD_LOCAL)) {
+    GetExported get = nullptr;
+    for (const char* name : {"libdl_android.so", "/system/lib64/libdl_android.so"}) {
+        if (void* const dl = dlopen(name, RTLD_NOW | RTLD_LOCAL)) {
             get = reinterpret_cast<GetExported>(dlsym(dl, "android_get_exported_namespace"));
+            if (get) {
+                break;
+            }
         }
     }
+    LOG_INFO(HW_GPU, "NX2_NPU android_get_exported_namespace: {}", get ? "found" : "not found");
     return get ? get("sphal") : nullptr;
 }
 

@@ -1,0 +1,8 @@
+NX2_PATCH_SKIP: Could not find IsSwitch2Program block in /home/claude/t281/src/core/core.cpp
+Applied Eglantine Switch 2 Android regression fixes:
+ - embedded NSP NPDM early detection / 12 GiB + 31.25 MHz startup
+ - Switch 2 QueryPointerBufferSize = 0x10000
+ - loose ExeFS Android library discovery restored
+ - NUP added to Android file/container extension sets
+ - save-data handoff diagnostics added
+ - (DKB keeps NCE; Dynarmic diagnostic disabled)

@@ -654,6 +654,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-adpf-keep-threads.py upstream
 
+      - name: Dynarmic ARM64 inline exclusive loads/stores (EDEN_NX2_JIT_INLINE_EXCLUSIVE)
+        shell: bash
+        run: python3 scripts/apply-nx2-dynarmic-inline-exclusive.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

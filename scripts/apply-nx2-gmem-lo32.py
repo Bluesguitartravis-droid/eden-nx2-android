@@ -5,8 +5,9 @@ the low 32 bits of the address and of the buffer base. The guest's 64-bit addres
 word of each pointer, ~20 integer ops per load) then becomes dead code the driver drops.
 Kakariko, Dec 2: the vertex shader bf5b5d00 (5,400 ir3 instructions, 48 registers, spills) makes
 56 such loads; its draws cost the same with no pixels (EDEN_NX2_VS_ONLY), so the vertex work is
-the cost. An address below the buffer base reads out of range (robust access returns 0) instead
-of returning 0 through the search."""
+the cost. Build 319: an address below the buffer base (32-bit offset >= 2 GiB) returns the
+fallback, as the search does; before, it read out of range, and Turnip's robust access returned
+buffer data, not 0 (Dec 3: the equipment menu's Link model was a black oval, fixed by =0)."""
 from pathlib import Path
 import sys
 
@@ -51,7 +52,15 @@ sub("""        if (info.native_global_bounds) {
 """        if (nx2_lo32_request && info.native_global_bounds && buffers.size() == 1) {
             const u32 index{buffers[0]};
             candidates.push_back(index);
-            Route single{std::move(candidates), Const(index), base_address(index)};
+            // An address below the base reads the fallback, as the 64-bit search does: robust
+            // access may return any word of the buffer for an out-of-range index, not 0 (the
+            // equipment menu's Link model read garbage and drew nothing). The 32-bit offset of an
+            // address up to 2 GiB below the base has its top bit set.
+            const Id base{base_address(index)};
+            const Id offset{OpISub(U32[1], OpUConvert(U32[1], addr), OpUConvert(U32[1], base))};
+            const Id above{OpULessThan(U1, offset, Const(0x80000000U))};
+            Route single{std::move(candidates),
+                         OpSelect(U32[1], above, Const(index), Const(~0U)), base};
             single.nx2_lo32 = true;
             return single;
         }

@@ -658,6 +658,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-dynarmic-inline-exclusive.py upstream
 
+      - name: Dynarmic ARM64 inline CNTPCT reads (EDEN_NX2_INLINE_CNTPCT)
+        shell: bash
+        run: python3 scripts/apply-nx2-dynarmic-inline-cntpct.py upstream
+
       - name: NPU probe (EDEN_NX2_NPU_PROBE) with Qualcomm's QNN HTP runtime from QAIRT
         shell: bash
         run: |

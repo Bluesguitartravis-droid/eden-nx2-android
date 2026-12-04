@@ -5,8 +5,9 @@ the low 32 bits of the address and of the buffer base. The guest's 64-bit addres
 word of each pointer, ~20 integer ops per load) then becomes dead code the driver drops.
 Kakariko, Dec 2: the vertex shader bf5b5d00 (5,400 ir3 instructions, 48 registers, spills) makes
 56 such loads; its draws cost the same with no pixels (EDEN_NX2_VS_ONLY), so the vertex work is
-the cost. An address below the buffer base reads out of range (robust access returns 0) instead
-of returning 0 through the search."""
+the cost. Build 319: an address below the buffer base (32-bit offset >= 2 GiB) returns the
+fallback, as the search does; before, it read out of range, and Turnip's robust access returned
+buffer data, not 0 (Dec 3: the equipment menu's Link model was a black oval, fixed by =0)."""
 from pathlib import Path
 import sys
 
@@ -51,6 +52,13 @@ sub("""        if (info.native_global_bounds) {
 """        if (nx2_lo32_request && info.native_global_bounds && buffers.size() == 1) {
             const u32 index{buffers[0]};
             candidates.push_back(index);
+            // An address below the base reads the fallback, as the 64-bit search does: robust
+            // access may return any word of the buffer for an out-of-range index, not 0 (the
+            // equipment menu's Link model read garbage and drew nothing). The 32-bit offset of an
+            // address up to 2 GiB below the base has its top bit set.
+            // Build 328: without a branch (319 routed to ~0 below the base, which made every
+            // load a real branch: bf5b5d00 went back to 3,385 instructions and spills). The load
+            // itself selects index 0 and the fallback when the address is below the base.
             Route single{std::move(candidates), Const(index), base_address(index)};
             single.nx2_lo32 = true;
             return single;
@@ -77,6 +85,28 @@ sub("""            const Id ssbo_offset{OpUConvert(U32[1], OpISub(U64, addr, rou
                 nx2_lo32 ? OpISub(U32[1], OpUConvert(U32[1], addr), OpUConvert(U32[1], route_base))
                          : OpUConvert(U32[1], OpISub(U64, addr, route_base))};
             const Id ssbo_index{OpShiftRightLogical(U32[1], ssbo_offset, Const(shift))};""")
+
+# 5. A lo32 load has no branch: below the base it reads element 0 and returns the fallback.
+sub("""        Id value{fallback};
+        Id predecessor{header_label};
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const Id routed{OpIEqual(U1, route, Const(candidates[i]))};""",
+"""        if (nx2_lo32 && has_value && candidates.size() == 1) {
+            const Id ssbo_id{ssbos[candidates[0]].*ssbo_member};
+            const Id offset{
+                OpISub(U32[1], OpUConvert(U32[1], addr), OpUConvert(U32[1], route_base))};
+            // The 32-bit offset of an address up to 2 GiB below the base has its top bit set.
+            const Id above{OpULessThan(U1, offset, Const(0x80000000U))};
+            const Id ssbo_index{
+                OpSelect(U32[1], above, OpShiftRightLogical(U32[1], offset, Const(shift)), zero)};
+            const Id result{
+                callback(element(type_def.element, ssbo_id, ssbo_index), ssbo_id, ssbo_index)};
+            return OpSelect(result_type, above, result, fallback);
+        }
+        Id value{fallback};
+        Id predecessor{header_label};
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const Id routed{OpIEqual(U1, route, Const(candidates[i]))};""")
 
 path.write_text(text)
 print("apply-nx2-gmem-lo32: applied")

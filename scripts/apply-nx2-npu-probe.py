@@ -56,4 +56,14 @@ if "libQnn" not in text:
     # The Hexagon skeleton is not an ARM library: keep Qualcomm's files exactly as shipped.
     text = text.replace(old, old + '        jniLibs.keepDebugSymbols += "**/libQnn*.so"\n', 1)
     gradle.write_text(text)
+manifest = root / "src/android/app/src/main/AndroidManifest.xml"
+text = manifest.read_text()
+if "libcdsprpc.so" not in text:
+    # Android only lets an app load a vendor's public library (FastRPC, the NPU's transport)
+    # when the manifest names it (build 321/322: "libcdsprpc.so not found" in clns-7).
+    old = "    </application>"
+    if text.count(old) != 1:
+        sys.exit("apply-nx2-npu-probe: AndroidManifest </application> anchor not found")
+    text = text.replace(old, '        <uses-native-library android:name="libcdsprpc.so" android:required="false" />\n' + old, 1)
+    manifest.write_text(text)
 print("apply-nx2-npu-probe: applied")

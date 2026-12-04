@@ -662,6 +662,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-dynarmic-inline-cntpct.py upstream
 
+      - name: GPU split spin with isb (EDEN_NX2_SPLIT_SPIN)
+        shell: bash
+        run: python3 scripts/apply-nx2-split-spin.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

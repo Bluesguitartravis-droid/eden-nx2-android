@@ -113,6 +113,24 @@ sub("""    if (!DrawManager::IsInstanceLoopMethod(method) && !IsFastDrawDeltaMet
         VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Method, method);
     }
 """, "ProcessMethodCall")
+# 343: the macro that reads memory on the split's back (Castle Town: macro 0x142, ~20,000 calls a
+# second, writes 0x154, 0x155, 0x158 and render_enable.mode) no longer ends draw reuse as a
+# deferred call: its register writes go through CallMethod, which ends it where they matter.
+sub("""        fs.parameters, VideoCommon::GpuSplit::Writes::Caches);
+""", """        fs.parameters, VideoCommon::GpuSplit::Writes::Caches,
+        Nx2FastDrawReports() ? VideoCommon::GpuSplit::FastDrawNeutral : 0);
+""", "FrontRunOnBack DeferWords")
+split_h = path.parent.parent / "gpu_split.h"
+header = split_h.read_text()
+old_h = """    void DeferWords(const Func& func, std::span<const u32> words,
+                    Writes writes = Writes::Anywhere) {"""
+new_h = """    void DeferWords(const Func& func, std::span<const u32> words,
+                    Writes writes = Writes::Anywhere, u64 flags = 0) {"""
+old_e = "        entry[0] = static_cast<u64>(Kind::Call) | (u64{payload} << 8);"
+new_e = "        entry[0] = static_cast<u64>(Kind::Call) | flags | (u64{payload} << 8);"
+if header.count(old_h) != 1 or header.count(old_e) != 1:
+    sys.exit("apply-nx2-fast-draw-reports: gpu_split.h anchors not found")
+split_h.write_text(header.replace(old_h, new_h, 1).replace(old_e, new_e, 1))
 for inc in ("<array>", "<string>"):
     if f"#include {inc}" not in text:
         sub("#include <chrono>\n", f"#include {inc}\n#include <chrono>\n", "std include")

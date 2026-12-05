@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EDEN_NX2_FAST_DRAW_REPORTS=1 (build 341; read at app start, default off).
+"""EDEN_NX2_FAST_DRAW_REPORTS=1|2 (builds 341-342; read at app start, default off).
 
 Castle Town, Dec 5 (340, EDEN_NX2_PROFILE=1): of ~69,000 draws a second only ~15,500 take the
 fast (delta) path; ~46,000 resolve in full because "state changed", and for ~20,000 of them the
@@ -13,7 +13,11 @@ a submit, a left render pass or a released fence end the delta chain by themselv
 0x154/0x155 only say where a macro reads its parameters. With the switch
 - report_semaphore's address, payload and query words and 0x154/0x155 are draw parameters, and
 - a report of type Payload does not end draw reuse (other report types do, as before).
-EDEN_NX2_FAST_DRAW_VERIFY=1 still compares every delta draw with a full resolve."""
+EDEN_NX2_FAST_DRAW_VERIFY=1 still compares every delta draw with a full resolve.
+
+342: on 341 the 0x6c3 breaks stayed (19,400/s), so those reports are not of type Payload.
+`NX2_REPORTS 10 s` counts them by operation and type; =2 lets every report type keep draw
+reuse."""
 from pathlib import Path
 import sys
 
@@ -35,12 +39,44 @@ sub("""bool Maxwell3D::IsFastDrawParameter(u32 method) {
     switch (method) {
 """, """namespace {
 // NX2 (scripts/apply-nx2-fast-draw-reports.py): EDEN_NX2_FAST_DRAW_REPORTS=1, read once.
-bool Nx2FastDrawReports() {
-    static const bool on = [] {
+int Nx2FastDrawReportsLevel() {
+    static const int level = [] {
         const char* const value = std::getenv("EDEN_NX2_FAST_DRAW_REPORTS");
-        return value != nullptr && value[0] == '1';
+        return value == nullptr ? 0 : value[0] == '1' ? 1 : value[0] == '2' ? 2 : 0;
     }();
-    return on;
+    return level;
+}
+bool Nx2FastDrawReports() {
+    return Nx2FastDrawReportsLevel() != 0;
+}
+// 342: which reports the game sends (back thread), every 10 s with the switch set.
+void Nx2CountReport(u32 operation, u32 report) {
+    static std::array<std::array<u32, 32>, 4> counts{};
+    static std::chrono::steady_clock::time_point last{};
+    static u32 calls{};
+    ++counts[operation & 3][report & 31];
+    if ((++calls & 1023) != 0) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (last == std::chrono::steady_clock::time_point{}) {
+        last = now;
+        return;
+    }
+    if (now - last < std::chrono::seconds{10}) {
+        return;
+    }
+    last = now;
+    std::string line;
+    for (u32 op = 0; op < 4; ++op) {
+        for (u32 type = 0; type < 32; ++type) {
+            if (counts[op][type] != 0) {
+                line += fmt::format(" op {} type {}: {}", op, type, counts[op][type]);
+            }
+        }
+    }
+    counts = {};
+    LOG_INFO(HW_GPU, "NX2_REPORTS 10 s:{}", line);
 }
 } // Anonymous namespace
 
@@ -60,16 +96,26 @@ sub("""    if (!DrawManager::IsInstanceLoopMethod(method) && !IsFastDrawDeltaMet
         VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Method, method);
     }
 """, """    // NX2 fast draw reports: a payload report keeps draw reuse (the register holds the query).
-    const bool nx2_payload_report =
-        method == MAXWELL3D_REG_INDEX(report_semaphore.query) && Nx2FastDrawReports() &&
-        regs.report_semaphore.query.report.Value() == Regs::ReportSemaphore::Report::Payload &&
-        (regs.report_semaphore.query.operation == Regs::ReportSemaphore::Operation::Release ||
-         regs.report_semaphore.query.operation == Regs::ReportSemaphore::Operation::ReportOnly);
+    bool nx2_payload_report = false;
+    if (method == MAXWELL3D_REG_INDEX(report_semaphore.query) && Nx2FastDrawReports()) {
+        const auto operation = regs.report_semaphore.query.operation.Value();
+        const auto report = regs.report_semaphore.query.report.Value();
+        Nx2CountReport(static_cast<u32>(operation), static_cast<u32>(report));
+        // Level 2: every report type (counter reports end and begin host queries, which a delta
+        // draw does not keep either; a report that leaves the render pass ends the chain).
+        nx2_payload_report =
+            (report == Regs::ReportSemaphore::Report::Payload || Nx2FastDrawReportsLevel() >= 2) &&
+            (operation == Regs::ReportSemaphore::Operation::Release ||
+             operation == Regs::ReportSemaphore::Operation::ReportOnly);
+    }
     if (!DrawManager::IsInstanceLoopMethod(method) && !IsFastDrawDeltaMethod(method) &&
         !IsFastDrawQueryMethod(method) && !nx2_payload_report) {
         VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Method, method);
     }
 """, "ProcessMethodCall")
+for inc in ("<array>", "<string>"):
+    if f"#include {inc}" not in text:
+        sub("#include <chrono>\n", f"#include {inc}\n#include <chrono>\n", "std include")
 if "#include <cstdlib>" not in text:
     sub("#include <cstring>\n", "#include <cstdlib>\n#include <cstring>\n", "include")
 path.write_text(text)

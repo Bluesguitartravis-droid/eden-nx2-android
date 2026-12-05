@@ -678,6 +678,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-upload-after-prior.py upstream
 
+      - name: Ocarina FSR says why the scene depth is unsupported
+        shell: bash
+        run: python3 scripts/apply-nx2-oot-depth-why.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

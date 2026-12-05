@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Acquire drains by cause, and EDEN_NX2_ACQUIRE_TRUST (build 334; live, 1 = on, default off).
+"""Acquire drains by cause, and EDEN_NX2_ACQUIRE_TRUST (builds 334-335; live, 1 = on, default off).
 
 Castle Town, Dec 4 (332, profile on): the split's front drains the back at ~8,200 equal or mask
 acquires a second (most are polls of suspended channels) and ~1,850 of them wait, ~200 ms/s.
@@ -11,7 +11,10 @@ those that work is just draws or dispatches whose shader stores are placed nowhe
 - EDEN_NX2_ACQUIRE_TRUST=1: an acquire whose word memory already meets, with no release or
   placed write to it queued, on a page no GPU work ever wrote, passes without the drain. The back
   checks at that place that the page still is not GPU-written; one miss logs an error and turns
-  the trust off until Eden restarts."""
+  the trust off until Eden restarts.
+- 335: also an acquire whose last queued release meets it when only such stores follow that
+  release (334 found ~5,600 of these drains per 10 s at Castle Town, ~165 ms/s of front waits;
+  none of the 334 kind)."""
 from pathlib import Path
 import sys
 
@@ -35,8 +38,10 @@ enum class Nx2DrainWhy : u32 {
     SettledNotMet,  ///< Nothing sent meets it
     Elsewhere,
     Unknown,
-    AnywhereWrites, ///< Only unplaced shader stores sent before could change the word
-    NotedWrites,    ///< A release or a placed write to the word is queued
+    AnywhereWrites, ///< No release queued, only unplaced shader stores could change the word
+    ReleaseThenStores, ///< A release queued, then only unplaced shader stores
+    NotedWrites,    ///< A release queued, then placed writes or unplaced copies
+    PlacedWrites,   ///< No release queued, placed writes or unplaced copies
     Unnoted,
     Fenced,
     Other, ///< Settings, an unmapped or GPU-written word, a reach acquire's queued release
@@ -54,6 +59,8 @@ struct Nx2AcquireWhy {
     // Front thread: the cause CheckWithoutDrain found for the drain that follows.
     Nx2DrainWhy why{Nx2DrainWhy::Other};
     bool met_before{};
+    bool note_meets{};         ///< ReleaseThenStores: the release's value meets the acquire
+    u64 note_position{};
     std::array<std::array<Cell, static_cast<size_t>(Nx2DrainWhy::Count)>, 2> cells{};
     std::atomic<u64> trust_passes{};
     std::atomic<u64> trust_misses{};
@@ -90,7 +97,8 @@ void Nx2ReportAcquireWhy() {
     why.last_report = now;
     static constexpr std::array<const char*, static_cast<size_t>(Nx2DrainWhy::Count)> names{
         "nothing sent meets it", "read elsewhere", "unknown release", "unplaced stores only",
-        "write to the word queued", "unnoted release", "fenced release", "other"};
+        "release then stores", "release then other writes", "placed writes", "unnoted release",
+        "fenced release", "other"};
     std::string line;
     for (size_t poll = 0; poll < 2; ++poll) {
         line += poll == 0 ? "at the method:" : " | polls:";
@@ -148,6 +156,7 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
                                u64& release) {
     g_nx2_why.why = Nx2DrainWhy::Other; // NX2 acquire why
     g_nx2_why.met_before = false;
+    g_nx2_why.note_meets = false;
 '''
 replace('''AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire,
                                u64& release) {
@@ -179,17 +188,53 @@ replace('''        VideoCommon::Count(stats.drain_operation);
                     nx2_why.why = Nx2DrainWhy::Fenced;
                     break;
                 default: {
-                    const bool anywhere_only =
-                        !split.QueuedSemaphoreWriteAt(*device) &&
-                        split.Ran(split.OtherWritesTarget(memory, acquire.address)) &&
+                    // Writes::Caches entries (draws and dispatches whose shader stores are placed
+                    // nowhere) are the only ones queued after the last release noted to the word,
+                    // or after everything if none is queued.
+                    const auto note = split.QueuedSemaphoreWriteAt(*device);
+                    const u64 placed = split.OtherWritesTarget(memory, acquire.address);
+                    const bool cache_only =
+                        (note ? note->position >= placed : split.Ran(placed)) &&
                         !Nx2MayBeGpuWritten(*device, sizeof(u32)) &&
                         !memory.OverlapsSyncpointShim(acquire.address, sizeof(u32)) &&
                         !Nx2MirrorShadow::Get().Diverts(*device);
-                    nx2_why.why =
-                        anywhere_only ? Nx2DrainWhy::AnywhereWrites : Nx2DrainWhy::NotedWrites;
+                    if (!cache_only) {
+                        nx2_why.why = note ? Nx2DrainWhy::NotedWrites : Nx2DrainWhy::PlacedWrites;
+                    } else if (note) {
+                        nx2_why.why = Nx2DrainWhy::ReleaseThenStores;
+                        nx2_why.note_meets = note->known && !note->at_least && !note->fenced &&
+                                             acquire.Matches(note->payload);
+                        nx2_why.note_position = note->position;
+                    } else {
+                        nx2_why.why = Nx2DrainWhy::AnywhereWrites;
+                    }
                     break;
                 }
                 }
+            }
+            if (nx2_why.why == Nx2DrainWhy::ReleaseThenStores && nx2_why.note_meets &&
+                Nx2AcquireTrust()) {
+                // The last release to the word meets it and only unplaced shader stores follow
+                // it: as MetByQueued, checked on the back as below.
+                split.Defer(
+                    [page = *device] {
+                        if (Nx2IsGpuWritten(page)) {
+                            g_nx2_why.trust_misses.fetch_add(1, std::memory_order_relaxed);
+                            if (!g_nx2_why.trust_broken.exchange(true)) {
+                                LOG_ERROR(HW_GPU,
+                                          "NX2 acquire trust: the page of semaphore word {:#x} "
+                                          "was GPU-written after an acquire passed on it; "
+                                          "EDEN_NX2_ACQUIRE_TRUST is off until Eden restarts",
+                                          page);
+                            }
+                        }
+                    },
+                    VideoCommon::GpuSplit::FastDrawNeutral, VideoCommon::GpuSplit::Writes::Noted);
+                nx2_why.trust_passes.fetch_add(1, std::memory_order_relaxed);
+                nx2_why.why = Nx2DrainWhy::Other;
+                release = nx2_why.note_position;
+                Nx2ReportAcquireWhy();
+                return AcquireCheck::MetByQueued;
             }
             if (nx2_why.why == Nx2DrainWhy::AnywhereWrites && nx2_why.met_before &&
                 Nx2AcquireTrust()) {

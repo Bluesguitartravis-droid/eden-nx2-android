@@ -65,6 +65,22 @@ Known open problems: Mario Kart World's stripes on Turnip, Ocarina of Time's gli
 saturated), the GameChat and camera services are placeholders. NPU upscaling (as in Winlator-NeuralScale) was
 tried: the Odin 3's firmware gives apps no access to the NPU, so it is not in the build.
 
+## GPU driver
+
+The figures above use **Turnip NX2 3**, this repo's own build of Mesa's open-source Turnip driver for the
+Adreno 8xx (A830 in the Odin 3):
+
+- Download: [`Turnip_NX2_3.zip`](https://github.com/Bluesguitartravis-droid/eden-nx2-android/releases/tag/turnip-nx2-3)
+  (release `turnip-nx2-3`). Install it in Eden from Settings > GPU Driver Manager, then pick it for the game
+  (Ocarina of Time uses it through its own per-game settings).
+- Built from Mesa `ea263eeb80f3` (main of Nov 29, 2026, Vulkan 1.4.368) with the A8xx recipe of
+  [StevenMXZ/Adreno-Tools-Drivers](https://github.com/StevenMXZ/Adreno-Tools-Drivers) at `a4255176`, Android's
+  strict mode off (so `VK_EXT_mesh_shader` is exposed), by `.github/workflows/turnip-build.yml`
+  (settings in `turnip/config.env`).
+- For Ocarina of Time keep `EDEN_NX2_FORCE_MESH_FALLBACK=1` in the switches file: Eden's own mesh-shader
+  emulation ran ~4 % faster than the driver's mesh shaders on this driver.
+- Turnip Gen8 V39 also works; Qualcomm's stock driver does not draw Mario Kart World's ground.
+
 ## Tips
 
 - Launch Switch 2 games as loose folders (or .nup); Switch 2 games inside NSPs are not detected. Folder games

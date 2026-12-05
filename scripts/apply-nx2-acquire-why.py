@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Acquire drains by cause, and EDEN_NX2_ACQUIRE_TRUST (builds 334-336; live, 1 = on, default off).
+"""Acquire drains by cause, and EDEN_NX2_ACQUIRE_TRUST (builds 334-337; live, 1 = on, default off).
 
 Castle Town, Dec 4 (332, profile on): the split's front drains the back at ~8,200 equal or mask
 acquires a second (most are polls of suspended channels) and ~1,850 of them wait, ~200 ms/s.
@@ -19,7 +19,9 @@ those that work is just draws or dispatches whose shader stores are placed nowhe
   release queued to the word but other writes that might reach it, and every one whose word met
   the acquire before the drain still met it after (3,210 of 3,210). With the switch such an
   acquire passes when memory meets it; the back reads the word once the writes before it ran,
-  and a value that no longer meets it turns the trust off."""
+  and a value that no longer meets it turns the trust off.
+- 337: 336 never passed one: diverted (mirror shadow) words were left out. They pass too, read
+  through the shadow; the trust line counts every refusal by reason."""
 from pathlib import Path
 import sys
 
@@ -69,6 +71,8 @@ struct Nx2AcquireWhy {
     u64 note_position{};
     std::array<std::array<Cell, static_cast<size_t>(Nx2DrainWhy::Count)>, 2> cells{};
     std::atomic<u64> trust_passes{};
+    /// 336 trust refused: not met as read, GPU-written page, syncpoint shim; [3] passed diverted
+    std::array<std::atomic<u64>, 4> refused{};
     std::atomic<u64> trust_misses{};
     std::atomic<bool> trust_broken{};
     std::chrono::steady_clock::time_point last_report{};
@@ -122,8 +126,13 @@ void Nx2ReportAcquireWhy() {
             }
         }
     }
-    LOG_INFO(HW_GPU, "NX2_ACQUIRE_WHY 10 s: {} | trust: {} passed, {} misses{}", line,
+    LOG_INFO(HW_GPU, "NX2_ACQUIRE_WHY 10 s: {} | trust: {} passed ({} of them diverted words), "
+             "refused {} not met, {} GPU-written, {} shim; {} misses{}", line,
              why.trust_passes.exchange(0, std::memory_order_relaxed),
+             why.refused[3].exchange(0, std::memory_order_relaxed),
+             why.refused[0].exchange(0, std::memory_order_relaxed),
+             why.refused[1].exchange(0, std::memory_order_relaxed),
+             why.refused[2].exchange(0, std::memory_order_relaxed),
              why.trust_misses.load(std::memory_order_relaxed),
              why.trust_broken.load(std::memory_order_relaxed) ? " (off)" : "");
 }
@@ -245,18 +254,40 @@ replace('''        VideoCommon::Count(stats.drain_operation);
                 Nx2ReportAcquireWhy();
                 return AcquireCheck::MetByQueued;
             }
-            if ((nx2_why.why == Nx2DrainWhy::UnplacedWrites ||
-                 nx2_why.why == Nx2DrainWhy::PlacedWrites) &&
-                nx2_why.met_before && !Nx2MayBeGpuWritten(*device, sizeof(u32)) &&
-                !memory.OverlapsSyncpointShim(acquire.address, sizeof(u32)) &&
-                !Nx2MirrorShadow::Get().Diverts(*device) && Nx2AcquireTrust()) {
-                // Memory meets it and no release to the word is queued: writes queued before
-                // may still change it. The back reads the word once they ran; one that no longer
-                // meets the acquire turns the trust off.
+            const bool nx2_no_note_writes = nx2_why.why == Nx2DrainWhy::UnplacedWrites ||
+                                            nx2_why.why == Nx2DrainWhy::PlacedWrites;
+            bool nx2_seen_met = false;
+            if (nx2_no_note_writes && Nx2AcquireTrust()) {
+                // What an acquire reads there now: the mirror shadow's value of a diverted word.
+                const bool diverted = Nx2MirrorShadow::Get().Diverts(*device);
+                const u32 seen =
+                    diverted ? Nx2MirrorShadow::Get().Read(*device, now_word).value_or(now_word)
+                             : now_word;
+                nx2_seen_met = !Nx2ListIndirect::IsPlaceholder(seen) && acquire.Matches(seen);
+                auto& refused = nx2_why.refused;
+                if (!nx2_seen_met) {
+                    refused[0].fetch_add(1, std::memory_order_relaxed);
+                } else if (Nx2MayBeGpuWritten(*device, sizeof(u32))) {
+                    refused[1].fetch_add(1, std::memory_order_relaxed);
+                    nx2_seen_met = false;
+                } else if (memory.OverlapsSyncpointShim(acquire.address, sizeof(u32))) {
+                    refused[2].fetch_add(1, std::memory_order_relaxed);
+                    nx2_seen_met = false;
+                } else if (diverted) {
+                    refused[3].fetch_add(1, std::memory_order_relaxed); // Passed: counted only
+                }
+            }
+            if (nx2_seen_met) {
+                // Memory (or the mirror shadow) meets it and no release to the word is queued:
+                // writes queued before may still change it. The back reads the word once they
+                // ran; one that no longer meets the acquire turns the trust off.
                 split.Defer(
                     [memory_ptr = &memory, address = acquire.address, page = *device,
                      checked = acquire] {
-                        const u32 word = memory_ptr->Read<u32>(address);
+                        u32 word = memory_ptr->Read<u32>(address);
+                        if (Nx2MirrorShadow::Get().Diverts(page)) {
+                            word = Nx2MirrorShadow::Get().Read(page, word).value_or(word);
+                        }
                         if (checked.Matches(word) && !Nx2IsGpuWritten(page)) {
                             return;
                         }

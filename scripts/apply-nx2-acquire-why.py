@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Acquire drains by cause, and EDEN_NX2_ACQUIRE_TRUST (builds 334-335; live, 1 = on, default off).
+"""Acquire drains by cause, and EDEN_NX2_ACQUIRE_TRUST (builds 334-336; live, 1 = on, default off).
 
 Castle Town, Dec 4 (332, profile on): the split's front drains the back at ~8,200 equal or mask
 acquires a second (most are polls of suspended channels) and ~1,850 of them wait, ~200 ms/s.
@@ -14,7 +14,12 @@ those that work is just draws or dispatches whose shader stores are placed nowhe
   the trust off until Eden restarts.
 - 335: also an acquire whose last queued release meets it when only such stores follow that
   release (334 found ~5,600 of these drains per 10 s at Castle Town, ~165 ms/s of front waits;
-  none of the 334 kind)."""
+  none of the 334 kind).
+- 336: 335 found that case rare too; the cost is ~4,950 drains per 10 s (~150 ms/s) with no
+  release queued to the word but other writes that might reach it, and every one whose word met
+  the acquire before the drain still met it after (3,210 of 3,210). With the switch such an
+  acquire passes when memory meets it; the back reads the word once the writes before it ran,
+  and a value that no longer meets it turns the trust off."""
 from pathlib import Path
 import sys
 
@@ -41,7 +46,8 @@ enum class Nx2DrainWhy : u32 {
     AnywhereWrites, ///< No release queued, only unplaced shader stores could change the word
     ReleaseThenStores, ///< A release queued, then only unplaced shader stores
     NotedWrites,    ///< A release queued, then placed writes or unplaced copies
-    PlacedWrites,   ///< No release queued, placed writes or unplaced copies
+    UnplacedWrites, ///< No release queued, unplaced writes (copies, uploads) queued
+    PlacedWrites,   ///< No release queued, placed writes near the word queued
     Unnoted,
     Fenced,
     Other, ///< Settings, an unmapped or GPU-written word, a reach acquire's queued release
@@ -97,7 +103,7 @@ void Nx2ReportAcquireWhy() {
     why.last_report = now;
     static constexpr std::array<const char*, static_cast<size_t>(Nx2DrainWhy::Count)> names{
         "nothing sent meets it", "read elsewhere", "unknown release", "unplaced stores only",
-        "release then stores", "release then other writes", "placed writes", "unnoted release",
+        "release then stores", "release then other writes", "unplaced writes", "placed writes near it", "unnoted release",
         "fenced release", "other"};
     std::string line;
     for (size_t poll = 0; poll < 2; ++poll) {
@@ -199,7 +205,10 @@ replace('''        VideoCommon::Count(stats.drain_operation);
                         !memory.OverlapsSyncpointShim(acquire.address, sizeof(u32)) &&
                         !Nx2MirrorShadow::Get().Diverts(*device);
                     if (!cache_only) {
-                        nx2_why.why = note ? Nx2DrainWhy::NotedWrites : Nx2DrainWhy::PlacedWrites;
+                        nx2_why.why = note ? Nx2DrainWhy::NotedWrites
+                                      : !split.Ran(split.LastUnplacedWrite())
+                                          ? Nx2DrainWhy::UnplacedWrites
+                                          : Nx2DrainWhy::PlacedWrites;
                     } else if (note) {
                         nx2_why.why = Nx2DrainWhy::ReleaseThenStores;
                         nx2_why.note_meets = note->known && !note->at_least && !note->fenced &&
@@ -235,6 +244,36 @@ replace('''        VideoCommon::Count(stats.drain_operation);
                 release = nx2_why.note_position;
                 Nx2ReportAcquireWhy();
                 return AcquireCheck::MetByQueued;
+            }
+            if ((nx2_why.why == Nx2DrainWhy::UnplacedWrites ||
+                 nx2_why.why == Nx2DrainWhy::PlacedWrites) &&
+                nx2_why.met_before && !Nx2MayBeGpuWritten(*device, sizeof(u32)) &&
+                !memory.OverlapsSyncpointShim(acquire.address, sizeof(u32)) &&
+                !Nx2MirrorShadow::Get().Diverts(*device) && Nx2AcquireTrust()) {
+                // Memory meets it and no release to the word is queued: writes queued before
+                // may still change it. The back reads the word once they ran; one that no longer
+                // meets the acquire turns the trust off.
+                split.Defer(
+                    [memory_ptr = &memory, address = acquire.address, page = *device,
+                     checked = acquire] {
+                        const u32 word = memory_ptr->Read<u32>(address);
+                        if (checked.Matches(word) && !Nx2IsGpuWritten(page)) {
+                            return;
+                        }
+                        g_nx2_why.trust_misses.fetch_add(1, std::memory_order_relaxed);
+                        if (!g_nx2_why.trust_broken.exchange(true)) {
+                            LOG_ERROR(HW_GPU,
+                                      "NX2 acquire trust: semaphore {:#x} (op {}, {:#x}) holds "
+                                      "{:#x} once the writes before it ran; "
+                                      "EDEN_NX2_ACQUIRE_TRUST is off until Eden restarts",
+                                      address, checked.operation, checked.value, word);
+                        }
+                    },
+                    VideoCommon::GpuSplit::FastDrawNeutral, VideoCommon::GpuSplit::Writes::Noted);
+                nx2_why.trust_passes.fetch_add(1, std::memory_order_relaxed);
+                nx2_why.why = Nx2DrainWhy::Other;
+                Nx2ReportAcquireWhy();
+                return AcquireCheck::Met;
             }
             if (nx2_why.why == Nx2DrainWhy::AnywhereWrites && nx2_why.met_before &&
                 Nx2AcquireTrust()) {

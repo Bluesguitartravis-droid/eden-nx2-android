@@ -183,6 +183,30 @@ void Nx2NoteCpu(PinnedRole role) {
 if text.count(old) != 1:
     sys.exit("apply-nx2-gpu-pin: PinCurrentThread anchor not found")
 text = text.replace(old, new, 1)
+# 339: EDEN_NX2_GPU_PIN_HELPERS=1 also keeps the helper threads (VulkanWorker, GPUFencingThread,
+# HostTiming, GPUSnapshot) off the two CPUs, with the guest cores.
+old = """void SetCurrentThreadName(const char* name) {
+"""
+new = """void SetCurrentThreadName(const char* name) {
+#if defined(__ANDROID__)
+    {
+        // NX2 (scripts/apply-nx2-gpu-pin.py)
+        static const bool helpers{[] {
+            const char* const value{std::getenv("EDEN_NX2_GPU_PIN_HELPERS")};
+            return value != nullptr && value[0] == '1';
+        }()};
+        if (helpers && name != nullptr &&
+            (std::strcmp(name, "VulkanWorker") == 0 || std::strcmp(name, "GPUFencingThread") == 0 ||
+             std::strcmp(name, "HostTiming") == 0 || std::strcmp(name, "GPUSnapshot") == 0)) {
+            PinCurrentThread(PinnedRole::GuestCore);
+            LOG_INFO(Common, "NX2 GPU pin: helper thread {} with the guest cores", name);
+        }
+    }
+#endif
+"""
+if text.count(old) != 1:
+    sys.exit("apply-nx2-gpu-pin: SetCurrentThreadName anchor not found")
+text = text.replace(old, new, 1)
 for header in ("<array>", "<atomic>"):
     if f"#include {header}" not in text:
         text = text.replace("#include <algorithm>\n", f"#include <algorithm>\n#include {header}\n", 1)

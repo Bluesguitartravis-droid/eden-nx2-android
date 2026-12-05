@@ -674,6 +674,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-acquire-why.py upstream
 
+      - name: Buffer uploads ahead of render passes after earlier submissions (EDEN_NX2_UPLOAD_AFTER_PRIOR)
+        shell: bash
+        run: python3 scripts/apply-nx2-upload-after-prior.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

@@ -666,6 +666,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-split-spin.py upstream
 
+      - name: GPU split threads on their own CPUs (EDEN_NX2_GPU_PIN)
+        shell: bash
+        run: python3 scripts/apply-nx2-gpu-pin.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

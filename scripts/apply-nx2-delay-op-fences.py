@@ -1,30 +1,27 @@
 #!/usr/bin/env python3
-"""EDEN_NX2_DELAY_OP_FENCES: a fence that follows queued report writes waits for them (build 344).
+"""EDEN_NX2_DELAY_OP_FENCES: delay a fence's own operation behind what lands with it (builds 344-346).
 
 Travis, Dec 6 (Zora's Domain torches, also Dodongo's Cavern): floor and wall lighting breaks into
-square tiles while the camera moves. GPU accuracy High fixes it (about 5 fps slower), and so does
-fence behavior Accurate at Normal accuracy (much slower). What both change is that a fence's own
-operation (the syncpoint's host increment) is queued behind the operations waiting for the host
-GPU, instead of running at once.
+square tiles while the camera moves. GPU accuracy High fixes it, and so do fence behaviors
+Accurate and Balanced at Normal accuracy. What they share is that a fence's own operation (a
+syncpoint's host increment) runs only after the host GPU passed the fence, behind the report
+writes and downloads that land then, instead of at once. Balanced costs nothing in Jabu-Jabu's
+Belly but 22 % at Zora's Fountain at night (37.3 -> 29 fps); Accurate 22 % in Jabu-Jabu.
 
-Ocarina sends an occlusion count (report type 21) per draw, about 48,000 a second. Below High
-accuracy those are written when the host GPU passes the next fence, but that fence's syncpoint is
-counted at once: the game sees the syncpoint, reads the counts before they land and lights its
-tiles from the previous frame's counts.
+EDEN_NX2_DELAY_OP_FENCES is a mask of reasons to delay a fence (the others still run at once):
+  1  report writes already waiting for the host GPU (Ocarina's occlusion counts, ~48,000 a second)
+  2  texture downloads committed to this fence (below High, a guest read of a GPU-written image
+     does not flush it: the guest reads what these downloads land)
+  4  query cache flushes
+  16 buffer downloads committed to this fence
+  8  a syncpoint fence while a fence delayed for 1, 2, 4 or 16 is still in flight: a syncpoint
+     counted at once lets the guest read before the earlier fence's writes landed
+Read live from the switches file (about once a second). NX2_OP_FENCES every 10 s: fences delayed
+out of all fences, by reason.
 
-EDEN_NX2_DELAY_OP_FENCES is a mask of reasons to delay a fence (others still run at once): 1 =
-operations already waiting (report writes), 2 = texture or buffer downloads committed to this
-fence, 4 = query cache flushes. Read live from the switches file (about once a second).
-NX2_OP_FENCES every 10 s: fences delayed this way out of all fences, by reason.
-
-Build 344 (mask 1 only) did not fix it: in Jabu-Jabu's Belly, dark floor blocks showed in 2 of 12
-frames of a 30 s camera swing (3 of 12 with it off, 0 of 12 at High). Build 345 adds 2 and 4: the
-buffer and texture caches download GPU-written data at every accuracy, and below High the
-syncpoint is counted before those downloads land.
-
-A syncpoint is a counter: a later fence's increment, counted at once, also meets a wait for an
-earlier delayed fence's value. So while a syncpoint has a delayed increment in flight, its later
-increments are delayed too (reason 8, "behind a delayed one"), and they land in order."""
+Jabu-Jabu's Belly, 30 s camera swings, frames with floor blocks: off 4 of 20, mask 1 (build 344)
+2 of 12, mask 7 (build 345, 2 and 16 together, 8 only for the same syncpoint) 1 of 24, High 0 of
+12, Accurate 0 of 12, Balanced 0 of 12."""
 from pathlib import Path
 import sys
 
@@ -41,12 +38,13 @@ new_include = """#include "video_core/gpu_split.h"
 
 namespace VideoCommon {
 // NX2 delay op fences (scripts/apply-nx2-delay-op-fences.py)
-/// The syncpoint SignalSyncPoint is signalling (-1: another fence), and the delayed increments
-/// of each syncpoint not counted yet.
-inline thread_local s32 g_nx2_signaling_syncpoint = -1;
-inline std::array<std::atomic<u32>, 192> g_nx2_syncpoint_held{};
+/// Whether SignalSyncPoint is signalling, and the fences delayed for what lands with them that
+/// the fencing thread has not released yet.
+inline thread_local bool g_nx2_signaling_syncpoint = false;
+inline std::atomic<u32> g_nx2_landing_in_flight{0};
 
-/// EDEN_NX2_DELAY_OP_FENCES: 1 waiting operations, 2 committed downloads, 4 query flushes.
+/// EDEN_NX2_DELAY_OP_FENCES: 1 waiting report writes, 2 texture downloads, 4 query flushes,
+/// 8 syncpoints behind those in flight, 16 buffer downloads.
 inline u32 Nx2DelayOpFences() {
     static std::atomic<s64> checked{-1};
     static std::atomic<u32> mask{0};
@@ -55,29 +53,23 @@ inline u32 Nx2DelayOpFences() {
                         .count();
     if (checked.exchange(now, std::memory_order_relaxed) != now) {
         const std::string value = Nx2LiveSwitch("EDEN_NX2_DELAY_OP_FENCES");
-        mask.store(static_cast<u32>(std::strtoul(value.c_str(), nullptr, 10)) & 7,
+        mask.store(static_cast<u32>(std::strtoul(value.c_str(), nullptr, 10)) & 31,
                    std::memory_order_relaxed);
     }
     return mask.load(std::memory_order_relaxed);
 }
 
 inline void Nx2CountOpFence(u32 why, u32 mask) {
-    static std::atomic<u64> total{}, held{}, ops{}, downloads{}, queries{}, behind{};
+    static std::array<std::atomic<u64>, 5> reasons{};
+    static std::atomic<u64> total{}, held{};
     static std::atomic<s64> reported_at{};
     total.fetch_add(1, std::memory_order_relaxed);
     if (why != 0) {
         held.fetch_add(1, std::memory_order_relaxed);
-        if (why & 1) {
-            ops.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (why & 2) {
-            downloads.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (why & 4) {
-            queries.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (why & 8) {
-            behind.fetch_add(1, std::memory_order_relaxed);
+        for (size_t bit = 0; bit < reasons.size(); ++bit) {
+            if (why & (1U << bit)) {
+                reasons[bit].fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
@@ -87,10 +79,12 @@ inline void Nx2CountOpFence(u32 why, u32 mask) {
     if (now - last >= 10 &&
         reported_at.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
         LOG_INFO(HW_GPU,
-                 "NX2_OP_FENCES 10 s: delayed {} of {} fences (waiting operations {}, downloads {}, "
-                 "query flushes {}, behind a delayed one {}; EDEN_NX2_DELAY_OP_FENCES={})",
-                 held.exchange(0), total.exchange(0), ops.exchange(0), downloads.exchange(0),
-                 queries.exchange(0), behind.exchange(0), mask);
+                 "NX2_OP_FENCES 10 s: delayed {} of {} fences (report writes {}, texture downloads "
+                 "{}, query flushes {}, syncpoints behind {}, buffer downloads {}; "
+                 "EDEN_NX2_DELAY_OP_FENCES={})",
+                 held.exchange(0), total.exchange(0), reasons[0].exchange(0),
+                 reasons[1].exchange(0), reasons[2].exchange(0), reasons[3].exchange(0),
+                 reasons[4].exchange(0), mask);
     }
 }
 } // namespace VideoCommon
@@ -119,8 +113,7 @@ old = """        auto [should_flush, committed_flushes] = CommitCacheFlushes();
 """
 new = """        auto [should_flush, committed_flushes] = CommitCacheFlushes();
         // NX2 delay op fences: the fence's own operation (a syncpoint's host increment) waits
-        // behind what lands when the host GPU passes the fence: report writes already queued
-        // (Ocarina's occlusion counts), downloads committed here, query cache flushes.
+        // behind what lands when the host GPU passes the fence, and behind earlier such fences.
         {
             const u32 mask = VideoCommon::Nx2DelayOpFences();
             u32 why = 0;
@@ -129,25 +122,26 @@ new = """        auto [should_flush, committed_flushes] = CommitCacheFlushes();
                     std::scoped_lock lock{uncommitted_guard};
                     why |= uncommitted_operations.empty() ? 0U : 1U;
                 }
-                if ((mask & 2) && committed_flushes != 0) {
+                if ((mask & 2) && (committed_flushes & TextureFlushes) != 0) {
                     why |= 2;
                 }
                 if ((mask & 4) && query_cache.HasUncommittedFlushes()) {
                     why |= 4;
                 }
-            }
-            const s32 syncpoint = VideoCommon::g_nx2_signaling_syncpoint;
-            if (mask != 0 && !delay_fence && syncpoint >= 0 &&
-                VideoCommon::g_nx2_syncpoint_held[syncpoint].load(std::memory_order_acquire) != 0) {
-                why |= 8;
+                if ((mask & 16) && (committed_flushes & BufferFlushes) != 0) {
+                    why |= 16;
+                }
+                if ((mask & 8) && VideoCommon::g_nx2_signaling_syncpoint &&
+                    VideoCommon::g_nx2_landing_in_flight.load(std::memory_order_acquire) != 0) {
+                    why |= 8;
+                }
             }
             delay_fence |= why != 0;
-            if (mask != 0 && delay_fence && syncpoint >= 0) {
-                auto& held = VideoCommon::g_nx2_syncpoint_held[syncpoint];
-                held.fetch_add(1, std::memory_order_acq_rel);
-                func = [inner = std::move(func), &held]() mutable {
+            if ((why & ~8U) != 0) {
+                VideoCommon::g_nx2_landing_in_flight.fetch_add(1, std::memory_order_acq_rel);
+                func = [inner = std::move(func)]() mutable {
                     inner();
-                    held.fetch_sub(1, std::memory_order_acq_rel);
+                    VideoCommon::g_nx2_landing_in_flight.fetch_sub(1, std::memory_order_acq_rel);
                 };
             }
             VideoCommon::Nx2CountOpFence(why, mask);
@@ -161,9 +155,9 @@ old = """        std::function<void()> func([this, value] { syncpoint_manager.In
         SignalFence(std::move(func));
 """
 new = """        std::function<void()> func([this, value] { syncpoint_manager.IncrementHost(value); });
-        VideoCommon::g_nx2_signaling_syncpoint = static_cast<s32>(value);
+        VideoCommon::g_nx2_signaling_syncpoint = true;
         SignalFence(std::move(func));
-        VideoCommon::g_nx2_signaling_syncpoint = -1;
+        VideoCommon::g_nx2_signaling_syncpoint = false;
 """
 if text.count(old) != 1:
     sys.exit("apply-nx2-delay-op-fences: SignalSyncPoint anchor not found")

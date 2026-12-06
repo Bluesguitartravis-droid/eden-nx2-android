@@ -43,7 +43,11 @@ really waits for the pending report writes and downloads. Mask 119 still hung: o
 semaphore word lacked a release (0x34cc) whose later neighbours had landed, a fence-flagged
 release left queued with no fence coming. Build 350: a waiting puller releases fences again
 whenever the switch is on, and bit 8 delays any fence while a delayed one with data is in
-flight."""
+flight.
+
+350: masks 87 and 119 still hang, with nothing left in the fence queue: the guest stops storing
+the word channel 2 waits for. Left between this and Balanced: with delayed fence settings every
+acquire drains the back (Puller::CheckWithoutDrain is off). Build 351: bit 128 does the same."""
 from pathlib import Path
 import sys
 
@@ -82,7 +86,8 @@ inline std::atomic<s64> g_nx2_ops_uncommitted{0};
 
 /// EDEN_NX2_DELAY_OP_FENCES: 1 waiting report writes, 2 texture downloads, 4 query flushes,
 /// 8 syncpoints behind those in flight, 16 buffer downloads; 32 the split's front treats fence
-/// writes as delayed (GpuSplit::FenceLanding); 64 other fences than syncpoints are delayed too.
+/// writes as delayed (GpuSplit::FenceLanding); 64 other fences than syncpoints are delayed too;
+/// 128 acquires drain the back as with delayed fence settings (Puller ReleasesLandAtOnce).
 inline u32 Nx2DelayOpFences() {
     static std::atomic<s64> checked{-1};
     static std::atomic<u32> mask{0};
@@ -91,7 +96,7 @@ inline u32 Nx2DelayOpFences() {
                         .count();
     if (checked.exchange(now, std::memory_order_relaxed) != now) {
         const std::string value = Nx2LiveSwitch("EDEN_NX2_DELAY_OP_FENCES");
-        mask.store(static_cast<u32>(std::strtoul(value.c_str(), nullptr, 10)) & 127,
+        mask.store(static_cast<u32>(std::strtoul(value.c_str(), nullptr, 10)) & 255,
                    std::memory_order_relaxed);
     }
     return mask.load(std::memory_order_relaxed);
@@ -296,6 +301,16 @@ new = """                    dma_pusher.memory_manager.Read<u32>((pending_acquir
     return false;"""
 if ptext.count(old) != 1:
     sys.exit("apply-nx2-delay-op-fences: puller report anchor not found")
+ptext = ptext.replace(old, new, 1)
+old = """    return !delay_fence && !Settings::IsGPULevelHigh();
+}
+"""
+new = """    return !delay_fence && !Settings::IsGPULevelHigh() &&
+           (VideoCommon::Nx2DelayOpFences() & 128) == 0;
+}
+"""
+if ptext.count(old) != 1:
+    sys.exit("apply-nx2-delay-op-fences: ReleasesLandAtOnce anchor not found")
 ptext = ptext.replace(old, new, 1)
 puller.write_text(ptext)
 

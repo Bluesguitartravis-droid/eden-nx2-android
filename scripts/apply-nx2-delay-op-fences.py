@@ -26,7 +26,15 @@ Jabu-Jabu's Belly, 30 s camera swings, frames with floor blocks: off 4 of 20, ma
 Build 345 with mask 7 hung Jabu-Jabu's Belly after ~10 minutes: every channel waited on a
 semaphore, the host GPU idle. Delayed fence modes need the puller to release fences again while
 it waits on an acquire (Puller::CanResumeAcquire): build 347 does that while any fence this switch
-delayed is still in flight."""
+delayed is still in flight.
+
+That did not help (347: mask 23 hung after ~1 min, mask 31 within seconds), while fence behavior
+Balanced, which delays every fence, ran without hanging. The split's front models when the back's
+writes land from the fence settings (GpuSplit::FenceLanding: QMD and compute reductions written
+by a SignalFence operation land "as the back runs them" unless the settings delay fences), so a
+fence delayed behind its back is a write the front takes for landed. Build 349 delays only
+syncpoint fences (the guest's own signal; the front does not model them); bit 64 delays the
+others too as before, and bit 32 makes FenceLanding report fenced writes."""
 from pathlib import Path
 import sys
 
@@ -59,7 +67,8 @@ inline std::atomic<u32> g_nx2_delayed_in_flight{0};
 inline std::atomic<u32> g_nx2_landing_in_flight{0};
 
 /// EDEN_NX2_DELAY_OP_FENCES: 1 waiting report writes, 2 texture downloads, 4 query flushes,
-/// 8 syncpoints behind those in flight, 16 buffer downloads.
+/// 8 syncpoints behind those in flight, 16 buffer downloads; 32 the split's front treats fence
+/// writes as delayed (GpuSplit::FenceLanding); 64 other fences than syncpoints are delayed too.
 inline u32 Nx2DelayOpFences() {
     static std::atomic<s64> checked{-1};
     static std::atomic<u32> mask{0};
@@ -68,7 +77,7 @@ inline u32 Nx2DelayOpFences() {
                         .count();
     if (checked.exchange(now, std::memory_order_relaxed) != now) {
         const std::string value = Nx2LiveSwitch("EDEN_NX2_DELAY_OP_FENCES");
-        mask.store(static_cast<u32>(std::strtoul(value.c_str(), nullptr, 10)) & 31,
+        mask.store(static_cast<u32>(std::strtoul(value.c_str(), nullptr, 10)) & 127,
                    std::memory_order_relaxed);
     }
     return mask.load(std::memory_order_relaxed);
@@ -144,7 +153,10 @@ new = """        auto [should_flush, committed_flushes] = CommitCacheFlushes();
         {
             const u32 mask = VideoCommon::Nx2DelayOpFences();
             u32 why = 0;
-            if (mask != 0 && !delay_fence) {
+            // Only syncpoints, unless bit 64: the split's front takes the other fences' writes
+            // (reductions, GpuSplit::FenceLanding) to land as the back runs them.
+            if (mask != 0 && !delay_fence &&
+                (VideoCommon::g_nx2_signaling_syncpoint || (mask & 64) != 0)) {
                 if (mask & 1) {
                     std::scoped_lock lock{uncommitted_guard};
                     why |= uncommitted_operations.empty() ? 0U : 1U;
@@ -217,4 +229,24 @@ if ptext.count(old) != 1:
     sys.exit("apply-nx2-delay-op-fences: puller re-release anchor not found")
 ptext = ptext.replace(old, new, 1)
 puller.write_text(ptext)
+
+split = Path(sys.argv[1]).resolve() / "src/video_core/gpu_split.cpp"
+stext = split.read_text()
+old = """    return delayed ? Landing::Fenced : Landing::AtRun;
+}
+"""
+new = """    return delayed || (VideoCommon::Nx2DelayOpFences() & 32) != 0 ? Landing::Fenced
+                                                                  : Landing::AtRun;
+}
+"""
+if stext.count(old) != 1:
+    sys.exit("apply-nx2-delay-op-fences: FenceLanding anchor not found")
+stext = stext.replace(old, new, 1)
+old = """#include "video_core/gpu_split.h"
+"""
+if stext.count(old) != 1:
+    sys.exit("apply-nx2-delay-op-fences: gpu_split include anchor not found")
+stext = stext.replace(old, old + """#include "video_core/nx2_delay_op_fences.h"
+""", 1)
+split.write_text(stext)
 print("apply-nx2-delay-op-fences: applied")

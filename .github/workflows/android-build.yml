@@ -686,6 +686,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-fast-draw-reports.py upstream
 
+      - name: Fences wait behind queued report writes (EDEN_NX2_DELAY_OP_FENCES)
+        shell: bash
+        run: python3 scripts/apply-nx2-delay-op-fences.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

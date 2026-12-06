@@ -34,7 +34,16 @@ writes land from the fence settings (GpuSplit::FenceLanding: QMD and compute red
 by a SignalFence operation land "as the back runs them" unless the settings delay fences), so a
 fence delayed behind its back is a write the front takes for landed. Build 349 delays only
 syncpoint fences (the guest's own signal; the front does not model them); bit 64 delays the
-others too as before, and bit 32 makes FenceLanding report fenced writes."""
+others too as before, and bit 32 makes FenceLanding report fenced writes.
+
+349: no syncpoint fence ever carries anything (delayed 0 of 68,000): Ocarina's fences are
+references, GPFIFO sync fences and the puller's fence releases (WaitPendingFences), whose
+operations do nothing or wake a waiter. So what High and Balanced fix is that a fence release
+really waits for the pending report writes and downloads. Mask 119 still hung: one channel's
+semaphore word lacked a release (0x34cc) whose later neighbours had landed, a fence-flagged
+release left queued with no fence coming. Build 350: a waiting puller releases fences again
+whenever the switch is on, and bit 8 delays any fence while a delayed one with data is in
+flight."""
 from pathlib import Path
 import sys
 
@@ -65,6 +74,11 @@ namespace VideoCommon {
 inline thread_local bool g_nx2_signaling_syncpoint = false;
 inline std::atomic<u32> g_nx2_delayed_in_flight{0};
 inline std::atomic<u32> g_nx2_landing_in_flight{0};
+/// For the puller's 2 s wait report: fences queued for the fencing thread, operations queued
+/// with them, and operations waiting for the next fence.
+inline std::atomic<s64> g_nx2_fences_queued{0};
+inline std::atomic<s64> g_nx2_ops_queued{0};
+inline std::atomic<s64> g_nx2_ops_uncommitted{0};
 
 /// EDEN_NX2_DELAY_OP_FENCES: 1 waiting report writes, 2 texture downloads, 4 query flushes,
 /// 8 syncpoints behind those in flight, 16 buffer downloads; 32 the split's front treats fence
@@ -86,7 +100,8 @@ inline u32 Nx2DelayOpFences() {
 /// A puller waiting on an acquire releases fences again while fences this switch delayed are in
 /// flight, as with delayed fence modes.
 inline bool Nx2DelayedFencesInFlight() {
-    return g_nx2_delayed_in_flight.load(std::memory_order_relaxed) != 0;
+    // Also with none in flight: a release queued behind the last fence waits for the next one.
+    return Nx2DelayOpFences() != 0;
 }
 
 inline void Nx2CountOpFence(u32 why, u32 mask) {
@@ -170,7 +185,7 @@ new = """        auto [should_flush, committed_flushes] = CommitCacheFlushes();
                 if ((mask & 16) && (committed_flushes & BufferFlushes) != 0) {
                     why |= 16;
                 }
-                if ((mask & 8) && VideoCommon::g_nx2_signaling_syncpoint &&
+                if ((mask & 8) &&
                     VideoCommon::g_nx2_landing_in_flight.load(std::memory_order_acquire) != 0) {
                     why |= 8;
                 }
@@ -209,6 +224,44 @@ new = """        std::function<void()> func([this, value] { syncpoint_manager.In
 if text.count(old) != 1:
     sys.exit("apply-nx2-delay-op-fences: SignalSyncPoint anchor not found")
 text = text.replace(old, new, 1)
+old = """        uncommitted_operations.emplace_back(std::move(func));
+        HoldUncommitted();
+    }
+
+    void SignalFence("""
+new = """        uncommitted_operations.emplace_back(std::move(func));
+        HoldUncommitted();
+        VideoCommon::g_nx2_ops_uncommitted.store(static_cast<s64>(uncommitted_operations.size()),
+                                                 std::memory_order_relaxed);
+    }
+
+    void SignalFence("""
+if text.count(old) != 1:
+    sys.exit("apply-nx2-delay-op-fences: SyncOperation anchor not found")
+text = text.replace(old, new, 1)
+old = """            pending_operations.emplace_back(std::move(uncommitted_operations));
+"""
+new = """            VideoCommon::g_nx2_ops_queued.fetch_add(
+                static_cast<s64>(uncommitted_operations.size()), std::memory_order_relaxed);
+            VideoCommon::g_nx2_ops_uncommitted.store(0, std::memory_order_relaxed);
+            VideoCommon::g_nx2_fences_queued.fetch_add(1, std::memory_order_relaxed);
+            pending_operations.emplace_back(std::move(uncommitted_operations));
+"""
+if text.count(old) != 1:
+    sys.exit("apply-nx2-delay-op-fences: pending anchor not found")
+text = text.replace(old, new, 1)
+old = """                released.hold.Release();
+                released.operations.clear();
+"""
+new = """                released.hold.Release();
+                VideoCommon::g_nx2_ops_queued.fetch_sub(
+                    static_cast<s64>(released.operations.size()), std::memory_order_relaxed);
+                VideoCommon::g_nx2_fences_queued.fetch_sub(1, std::memory_order_relaxed);
+                released.operations.clear();
+"""
+if text.count(old) != 1:
+    sys.exit("apply-nx2-delay-op-fences: release anchor not found")
+text = text.replace(old, new, 1)
 path.write_text(text)
 
 puller = Path(sys.argv[1]).resolve() / "src/video_core/engines/puller.cpp"
@@ -227,6 +280,22 @@ new = """        (delayed || Nx2LazySuspend() || VideoCommon::Nx2DelayedFencesIn
         now - pending_acquire->last_fences >= std::chrono::milliseconds{1}) {"""
 if ptext.count(old) != 1:
     sys.exit("apply-nx2-delay-op-fences: puller re-release anchor not found")
+ptext = ptext.replace(old, new, 1)
+old = """                    dma_pusher.memory_manager.Read<u32>((pending_acquire->address & ~GPUVAddr{0xf}) + 12));
+    }
+    return false;"""
+new = """                    dma_pusher.memory_manager.Read<u32>((pending_acquire->address & ~GPUVAddr{0xf}) + 12));
+        LOG_WARNING(HW_GPU,
+                    "NX2_OP_FENCES at the wait: {} fences queued with {} operations, {} operations "
+                    "wait for a fence, {} delayed fences in flight ({} with data), mask {}",
+                    VideoCommon::g_nx2_fences_queued.load(), VideoCommon::g_nx2_ops_queued.load(),
+                    VideoCommon::g_nx2_ops_uncommitted.load(),
+                    VideoCommon::g_nx2_delayed_in_flight.load(),
+                    VideoCommon::g_nx2_landing_in_flight.load(), VideoCommon::Nx2DelayOpFences());
+    }
+    return false;"""
+if ptext.count(old) != 1:
+    sys.exit("apply-nx2-delay-op-fences: puller report anchor not found")
 ptext = ptext.replace(old, new, 1)
 puller.write_text(ptext)
 

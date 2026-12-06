@@ -21,7 +21,12 @@ out of all fences, by reason.
 
 Jabu-Jabu's Belly, 30 s camera swings, frames with floor blocks: off 4 of 20, mask 1 (build 344)
 2 of 12, mask 7 (build 345, 2 and 16 together, 8 only for the same syncpoint) 1 of 24, High 0 of
-12, Accurate 0 of 12, Balanced 0 of 12."""
+12, Accurate 0 of 12, Balanced 0 of 12.
+
+Build 345 with mask 7 hung Jabu-Jabu's Belly after ~10 minutes: every channel waited on a
+semaphore, the host GPU idle. Delayed fence modes need the puller to release fences again while
+it waits on an acquire (Puller::CanResumeAcquire): build 347 does that while any fence this switch
+delayed is still in flight."""
 from pathlib import Path
 import sys
 
@@ -31,16 +36,26 @@ if "NX2 delay op fences" in text:
     print("apply-nx2-delay-op-fences: already applied")
     sys.exit(0)
 
-old_include = """#include "video_core/gpu_split.h"
-"""
-new_include = """#include "video_core/gpu_split.h"
+header = Path(sys.argv[1]).resolve() / "src/video_core/nx2_delay_op_fences.h"
+header.write_text("""// SPDX-License-Identifier: GPL-3.0-or-later
+// EDEN_NX2_DELAY_OP_FENCES (scripts/apply-nx2-delay-op-fences.py)
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <string>
+
+#include "common/common_types.h"
+#include "common/logging.h"
 #include "video_core/nx2_live_switch.h"
 
 namespace VideoCommon {
-// NX2 delay op fences (scripts/apply-nx2-delay-op-fences.py)
-/// Whether SignalSyncPoint is signalling, and the fences delayed for what lands with them that
-/// the fencing thread has not released yet.
+/// Whether SignalSyncPoint is signalling; the delayed fences the fencing thread has not released
+/// yet, and those among them delayed for what lands with them.
 inline thread_local bool g_nx2_signaling_syncpoint = false;
+inline std::atomic<u32> g_nx2_delayed_in_flight{0};
 inline std::atomic<u32> g_nx2_landing_in_flight{0};
 
 /// EDEN_NX2_DELAY_OP_FENCES: 1 waiting report writes, 2 texture downloads, 4 query flushes,
@@ -57,6 +72,12 @@ inline u32 Nx2DelayOpFences() {
                    std::memory_order_relaxed);
     }
     return mask.load(std::memory_order_relaxed);
+}
+
+/// A puller waiting on an acquire releases fences again while fences this switch delayed are in
+/// flight, as with delayed fence modes.
+inline bool Nx2DelayedFencesInFlight() {
+    return g_nx2_delayed_in_flight.load(std::memory_order_relaxed) != 0;
 }
 
 inline void Nx2CountOpFence(u32 why, u32 mask) {
@@ -88,6 +109,12 @@ inline void Nx2CountOpFence(u32 why, u32 mask) {
     }
 }
 } // namespace VideoCommon
+""")
+
+old_include = """#include "video_core/gpu_split.h"
+"""
+new_include = """#include "video_core/gpu_split.h"
+#include "video_core/nx2_delay_op_fences.h" // NX2 delay op fences
 """
 if text.count(old_include) != 1:
     sys.exit("apply-nx2-delay-op-fences: include anchor not found")
@@ -137,11 +164,19 @@ new = """        auto [should_flush, committed_flushes] = CommitCacheFlushes();
                 }
             }
             delay_fence |= why != 0;
-            if ((why & ~8U) != 0) {
-                VideoCommon::g_nx2_landing_in_flight.fetch_add(1, std::memory_order_acq_rel);
-                func = [inner = std::move(func)]() mutable {
+            if (why != 0) {
+                const bool landing = (why & ~8U) != 0;
+                VideoCommon::g_nx2_delayed_in_flight.fetch_add(1, std::memory_order_acq_rel);
+                if (landing) {
+                    VideoCommon::g_nx2_landing_in_flight.fetch_add(1, std::memory_order_acq_rel);
+                }
+                func = [inner = std::move(func), landing]() mutable {
                     inner();
-                    VideoCommon::g_nx2_landing_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                    if (landing) {
+                        VideoCommon::g_nx2_landing_in_flight.fetch_sub(1,
+                                                                       std::memory_order_acq_rel);
+                    }
+                    VideoCommon::g_nx2_delayed_in_flight.fetch_sub(1, std::memory_order_acq_rel);
                 };
             }
             VideoCommon::Nx2CountOpFence(why, mask);
@@ -163,4 +198,23 @@ if text.count(old) != 1:
     sys.exit("apply-nx2-delay-op-fences: SignalSyncPoint anchor not found")
 text = text.replace(old, new, 1)
 path.write_text(text)
+
+puller = Path(sys.argv[1]).resolve() / "src/video_core/engines/puller.cpp"
+ptext = puller.read_text()
+old = """#include "video_core/nx2_fast_draw.h"
+"""
+new = """#include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_delay_op_fences.h"
+"""
+if ptext.count(old) != 1:
+    sys.exit("apply-nx2-delay-op-fences: puller include anchor not found")
+ptext = ptext.replace(old, new, 1)
+old = """        (delayed || Nx2LazySuspend()) &&
+        now - pending_acquire->last_fences >= std::chrono::milliseconds{1}) {"""
+new = """        (delayed || Nx2LazySuspend() || VideoCommon::Nx2DelayedFencesInFlight()) &&
+        now - pending_acquire->last_fences >= std::chrono::milliseconds{1}) {"""
+if ptext.count(old) != 1:
+    sys.exit("apply-nx2-delay-op-fences: puller re-release anchor not found")
+ptext = ptext.replace(old, new, 1)
+puller.write_text(ptext)
 print("apply-nx2-delay-op-fences: applied")

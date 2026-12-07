@@ -11,7 +11,9 @@ wait for the GPU), 160-175 ms a second, about a third of the front's waits.
 
 With the switch the front, past the sync, has the back (at the list's place) record a copy of
 the page and submit it, then waits for that copy's tick like a dispatch-written list (Pending).
-Read live (about once a second). NX2_DRAW_LIST_COPY every 10 s: copies made, entries that waited
+355 copied only the page asked for: ~970 copies a second, each a GPU round trip for its channel,
+20.7 fps against 27 off. 356 copies every stale draw-written page at once, as the flush writes
+them all out. Read live (about once a second). NX2_DRAW_LIST_COPY every 10 s: copies made, entries that waited
 for one, pages that were not draw-written."""
 from pathlib import Path
 import sys
@@ -46,21 +48,32 @@ bool BufferCache<P>::Nx2RequestDrawListCopy(DAddr page) {
     if constexpr (IS_OPENGL) {
         return false;
     } else {
+        // Every draw-written page no copy or guest memory holds is copied, as
+        // Nx2FlushListPages writes them all out: the lists after this one then find theirs.
+        boost::container::small_vector<DAddr, 64> stale;
+        bool asked = false;
         {
             std::scoped_lock lock{nx2_list_mutex};
-            const auto it = nx2_list_pages.find(page);
-            if (it == nx2_list_pages.end() || !it->second.draw_written ||
-                it->second.synced_writes == it->second.writes) {
-                return false;
+            for (const auto& [addr, entry] : nx2_list_pages) {
+                if (!entry.draw_written || entry.synced_writes == entry.writes ||
+                    (entry.copy && entry.copy_writes == entry.writes)) {
+                    continue;
+                }
+                stale.push_back(addr);
+                asked = asked || addr == page;
             }
         }
-        constexpr DAddr page_size = DAddr{1} << Tegra::Nx2WrittenPageBits;
-        const BufferId buffer_id = FindBuffer(page, static_cast<u32>(page_size), false);
-        if (!buffer_id) {
+        if (!asked) {
             return false;
         }
-        nx2_list_copy_requests.emplace_back(buffer_id, page);
-        return true;
+        constexpr DAddr page_size = DAddr{1} << Tegra::Nx2WrittenPageBits;
+        for (const DAddr addr : stale) {
+            const BufferId buffer_id = FindBuffer(addr, static_cast<u32>(page_size), false);
+            if (buffer_id) {
+                nx2_list_copy_requests.emplace_back(buffer_id, addr);
+            }
+        }
+        return !nx2_list_copy_requests.empty();
     }
 }
 

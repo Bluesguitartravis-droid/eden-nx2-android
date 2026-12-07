@@ -670,6 +670,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-gpu-pin.py upstream
 
+      - name: Pin the split's threads again after Android moved them (EDEN_NX2_GPU_PIN)
+        shell: bash
+        run: python3 scripts/apply-nx2-gpu-repin.py upstream
+
       - name: Acquire drains by cause, trusted semaphore words (EDEN_NX2_ACQUIRE_TRUST)
         shell: bash
         run: python3 scripts/apply-nx2-acquire-why.py upstream

@@ -698,6 +698,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-ordered-releases.py upstream
 
+      - name: Reset the Ocarina upscaler on camera cuts (EDEN_NX2_OCARINA_CUT)
+        shell: bash
+        run: python3 scripts/apply-nx2-ocarina-cut.py upstream
+
       - name: Balanced fences without the DMA copy wait (EDEN_NX2_DMA_COPY_FINISH)
         shell: bash
         run: python3 scripts/apply-nx2-dma-copy-finish.py upstream

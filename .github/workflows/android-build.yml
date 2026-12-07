@@ -706,6 +706,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-draw-list-copy.py upstream
 
+      - name: Draw-marked command list pages read without a flush (EDEN_NX2_DRAW_LIST_TRUST)
+        shell: bash
+        run: python3 scripts/apply-nx2-draw-list-trust.py upstream
+
       - name: Balanced fences without the DMA copy wait (EDEN_NX2_DMA_COPY_FINISH)
         shell: bash
         run: python3 scripts/apply-nx2-dma-copy-finish.py upstream

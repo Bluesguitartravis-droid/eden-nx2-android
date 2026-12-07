@@ -12,7 +12,8 @@ draws also wrote, and the front then drains, flushes and syncs the host GPU for 
 have reached yet (cmdpage diag: ~8,500 a second "read without a drain, but a draw sent before it
 wrote those bytes").
 
-EDEN_NX2_LIST_INDIRECT_DRAW=1 (live): the front parses such an entry from guest memory as
+EDEN_NX2_LIST_INDIRECT_DRAW=1 (live): every such entry; 2: only one the old path would drain and
+flush for (build 359: 1 measured 2-4 fps slower than off at a fixed hub view). The front parses such an entry from guest memory as
 stand-ins with the instance count set to 1 (so the macro sends exactly one draw), after arming
 the back. The back, at the list's place, turns the macro's indexed draw into an indexed indirect
 draw of the entry's five words (as HLE_DrawIndexedIndirect: index buffer bound from its start
@@ -48,6 +49,7 @@ header.write_text("""// SPDX-License-Identifier: GPL-3.0-or-later
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <string>
 
 #include "common/common_types.h"
 #include "common/logging.h"
@@ -55,17 +57,19 @@ header.write_text("""// SPDX-License-Identifier: GPL-3.0-or-later
 
 namespace VideoCommon::Nx2ListIndirectDraw {
 
-/// Front thread; re-read about once a second.
-inline bool Enabled() {
+/// Front thread; re-read about once a second. 0 off, 1 every such entry, 2 only an entry the
+/// old path would drain and flush for (a draw-written page no copy or guest memory holds).
+inline u32 Mode() {
     static std::atomic<s64> checked{-1};
-    static std::atomic<bool> on{false};
+    static std::atomic<u32> mode{0};
     const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
                         std::chrono::steady_clock::now().time_since_epoch())
                         .count();
     if (checked.exchange(now, std::memory_order_relaxed) != now) {
-        on.store(Nx2LiveSwitch("EDEN_NX2_LIST_INDIRECT_DRAW") == "1", std::memory_order_relaxed);
+        const std::string value = Nx2LiveSwitch("EDEN_NX2_LIST_INDIRECT_DRAW");
+        mode.store(value == "1" ? 1U : value == "2" ? 2U : 0U, std::memory_order_relaxed);
     }
-    return on.load(std::memory_order_relaxed);
+    return mode.load(std::memory_order_relaxed);
 }
 
 enum Counter : size_t {
@@ -290,6 +294,7 @@ dp_h = root / "dma_pusher.h"
 replace(dp_h, """    bool TakeGpuWrittenDrawList(const CommandListHeader& header);
 """, """    bool TakeGpuWrittenDrawList(const CommandListHeader& header);
     bool TakeGpuWrittenIndirectDraw(const CommandListHeader& header);
+    bool Nx2TakeIndirectDrawWords(u32 entry_words);
 """)
 dp = root / "dma_pusher.cpp"
 replace(dp, """#include "video_core/dma_pusher.h"
@@ -307,14 +312,20 @@ replace(dp, """            maxwell3d->FrontListCallDone();
                                 "GPU indirect draw", submitted_copy);
         } else if (bool pending = false;""")
 replace(dp, """bool DmaPusher::FlushCachedCommands(GPUVAddr address, size_t size, bool live) {""", """bool DmaPusher::TakeGpuWrittenIndirectDraw(const CommandListHeader& header) {
-    // NX2 list indirect draw (scripts/apply-nx2-list-indirect-draw.py)
+    // NX2 list indirect draw (scripts/apply-nx2-list-indirect-draw.py): mode 1, every such entry.
+    if (header.size != 5 || VideoCommon::Nx2ListIndirectDraw::Mode() != 1) {
+        return false;
+    }
+    return Nx2TakeIndirectDrawWords(static_cast<u32>(header.size));
+}
+
+bool DmaPusher::Nx2TakeIndirectDrawWords(u32 entry_words) {
     namespace IndirectDraw = VideoCommon::Nx2ListIndirectDraw;
     constexpr u32 count = 5;
-    if (header.size != count || dma_state.method_count != count ||
+    if (entry_words != count || dma_state.method_count != count ||
         dma_state.method < MacroRegistersStart || (dma_state.method & 1) == 0 ||
         subchannels[dma_state.subchannel] == nullptr ||
-        subchannel_type[dma_state.subchannel] != Engines::EngineTypes::Maxwell3D ||
-        !IndirectDraw::Enabled()) {
+        subchannel_type[dma_state.subchannel] != Engines::EngineTypes::Maxwell3D) {
         return false;
     }
     auto& split = VideoCommon::GpuSplit::Get();
@@ -354,4 +365,15 @@ replace(dp, """bool DmaPusher::FlushCachedCommands(GPUVAddr address, size_t size
 }
 
 bool DmaPusher::FlushCachedCommands(GPUVAddr address, size_t size, bool live) {""")
+# Mode 2: only where the old path would drain and flush (ReadGpuWrittenCommands found no copy
+# and no synced guest memory for the page).
+replace(dp, """        if (where == GpuWrittenList::Unknown && pending != nullptr && split.Active() &&
+            Nx2DrawListCopy::Enabled()) {""", """        if (where == GpuWrittenList::Unknown && pending != nullptr && chunk == address &&
+            count == 5 && VideoCommon::Nx2ListIndirectDraw::Mode() == 2 &&
+            Nx2TakeIndirectDrawWords(count)) {
+            // NX2 list indirect draw, mode 2: the old path would drain and flush here.
+            return true;
+        }
+        if (where == GpuWrittenList::Unknown && pending != nullptr && split.Active() &&
+            Nx2DrawListCopy::Enabled()) {""")
 print("apply-nx2-list-indirect-draw: applied")

@@ -767,6 +767,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-arm64-jit-fpsr.patch"
 
+      - name: Hoisted mesh dispatches share their barriers; hoist on by default on Android (EDEN_NX2_MESH_BATCH, EDEN_NX2_MESH_HOIST)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-mesh-batch.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

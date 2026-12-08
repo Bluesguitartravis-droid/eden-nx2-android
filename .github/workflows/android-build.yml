@@ -718,6 +718,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-frame-work.py upstream
 
+      - name: Present deadlines on the vsync ticks (EDEN_NX2_VSYNC_PACING)
+        shell: bash
+        run: python3 scripts/apply-nx2-vsync-pacing.py upstream
+
       - name: Balanced fences without the DMA copy wait (EDEN_NX2_DMA_COPY_FINISH)
         shell: bash
         run: python3 scripts/apply-nx2-dma-copy-finish.py upstream

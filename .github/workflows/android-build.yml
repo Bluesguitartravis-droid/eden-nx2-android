@@ -738,6 +738,15 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-dma-copy-finish.py upstream
 
+      # Lichii nx2 fixes of Dec 1-5 for the mesh fallback (Eden's own mesh emulation, which
+      # EDEN_NX2_FORCE_MESH_FALLBACK=1 uses) and sparse buffers, cherry-picked onto the tree the
+      # steps above make: #2765 b15e8586, #2777 dfe2324c, #2820 ac4090b1, #2823 f88912be,
+      # #2826 5473dd09, #2829 b56d9767, #2864 e16134c5. Mesh packing (EDEN_NX2_MESH_PACK) is gone:
+      # #2864 dispatches per chunk.
+      - name: Lichii mesh fallback fixes of Dec 1-5 (#2765-#2864)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/upstream-mesh-fallback-dec.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

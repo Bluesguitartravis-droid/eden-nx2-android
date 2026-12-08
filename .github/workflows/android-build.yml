@@ -743,7 +743,10 @@ jobs:
       # steps above make: #2765 b15e8586, #2777 dfe2324c, #2820 ac4090b1, #2823 f88912be,
       # #2826 5473dd09, #2829 b56d9767, #2864 e16134c5. Mesh packing (EDEN_NX2_MESH_PACK) is gone:
       # #2864 dispatches per chunk.
+      # 366: left out to A/B Ocarina fps (365 read 36.5 vs 37.8 on 363 at the Zora's Domain save, other
+      # sessions). It did not stop Yoshi's device losses.
       - name: Lichii mesh fallback fixes of Dec 1-5 (#2765-#2864)
+        if: false
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/upstream-mesh-fallback-dec.patch"
 

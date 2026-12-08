@@ -714,6 +714,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-list-indirect-draw.py upstream
 
+      - name: Frame cost before the vblank wait (NX2_FRAME_WORK)
+        shell: bash
+        run: python3 scripts/apply-nx2-frame-work.py upstream
+
       - name: Balanced fences without the DMA copy wait (EDEN_NX2_DMA_COPY_FINISH)
         shell: bash
         run: python3 scripts/apply-nx2-dma-copy-finish.py upstream

@@ -763,6 +763,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-arm64-jit-profile.patch"
 
+      - name: arm64 JIT keeps guest FP flags in FPSR for a whole run, plain halt checks (EDEN_NX2_JIT_LAZY_FPSR, EDEN_NX2_JIT_PLAIN_HALT)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-arm64-jit-fpsr.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

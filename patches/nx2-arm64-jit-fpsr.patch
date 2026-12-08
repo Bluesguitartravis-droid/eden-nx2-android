@@ -1,0 +1,275 @@
+diff --git a/src/core/arm/dynarmic/arm_dynarmic_64.cpp b/src/core/arm/dynarmic/arm_dynarmic_64.cpp
+index eefd4635f3..a368f2fb8e 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic_64.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic_64.cpp
+@@ -10,6 +10,7 @@
+ #include <immintrin.h>
+ #endif
+ #include "common/settings.h"
++#include "video_core/nx2_live_switch.h"
+ #include "core/arm/dynarmic/arm_dynarmic.h"
+ #include "core/arm/dynarmic/arm_dynarmic_64.h"
+ #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
+@@ -554,6 +555,23 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
+         config.fastmem_pointer = std::nullopt;
+         config.fastmem_exclusive_access = false;
+     }
++#if defined(ARCHITECTURE_arm64)
++    // NX2 arm64 JIT (patches/nx2-arm64-jit-fpsr.patch). Read at each game boot (switches file).
++    // Lazy FPSR: Ocarina of Time's hottest JIT blocks spent ~37 % of their samples on
++    // `msr fpsr, xzr` (cleared before every stretch of FP code). The host FPSR now keeps the
++    // pending flags for a whole run. EDEN_NX2_JIT_LAZY_FPSR=0 restores the old behaviour.
++    // Plain halt checks: LDR instead of LDAR on block links and in the dispatcher.
++    // EDEN_NX2_JIT_PLAIN_HALT=0 restores LDAR.
++    if (Settings::values.cpu_accuracy.GetValue() == Settings::CpuAccuracy::Auto ||
++        Settings::values.cpu_accuracy.GetValue() == Settings::CpuAccuracy::Unsafe) {
++        config.nx2_lazy_fpsr = VideoCommon::Nx2LiveSwitch("EDEN_NX2_JIT_LAZY_FPSR") != "0";
++        config.nx2_plain_halt_check = VideoCommon::Nx2LiveSwitch("EDEN_NX2_JIT_PLAIN_HALT") != "0";
++    }
++    if (m_core_index == 0) {
++        LOG_INFO(Core_ARM, "NX2 JIT: lazy FPSR {}, plain halt checks {}",
++                 config.nx2_lazy_fpsr ? "on" : "off", config.nx2_plain_halt_check ? "on" : "off");
++    }
++#endif
+     if ((Kernel::Nx2ThreadStats::g_enabled || VideoCommon::StutterTrace::Enabled()) &&
+         m_core_index < g_jit_counters.size()) {
+         config.counters = &g_jit_counters[m_core_index];
+diff --git a/src/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp
+index 744b28f359..4aaba139ba 100644
+--- a/src/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp
++++ b/src/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp
+@@ -469,9 +469,26 @@ void A64AddressSpace::EmitPrelude() {
+         code.MRS(Xscratch1, oaknut::SystemReg::FPCR);
+         code.STR(Wscratch1, SP, offsetof(StackLayout, save_host_fpcr));
+         code.LDR(Wscratch0, Xstate, offsetof(A64JitState, fpcr));
+-        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++        if (conf.nx2_lazy_fpsr) {
++            // NX2: write FPCR only when the guest's differs from the host's (MSR FPCR stalls).
++            oaknut::Label same_fpcr;
++            code.CMP(Wscratch0, Wscratch1);
++            code.B(EQ, same_fpcr);
++            code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++            code.l(same_fpcr);
++        } else {
++            code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++        }
++        if (conf.nx2_lazy_fpsr) {
++            // NX2 lazy FPSR: no flags pending at entry; return_from_run_code merges them.
++            code.MSR(oaknut::SystemReg::FPSR, XZR);
++        }
+ 
+-        code.LDAR(Wscratch0, Xhalt);
++        if (conf.nx2_plain_halt_check) {
++            code.LDR(Wscratch0, Xhalt);
++        } else {
++            code.LDAR(Wscratch0, Xhalt);
++        }
+         code.CBNZ(Wscratch0, return_from_run_code);
+ 
+         code.BR(X19);
+@@ -509,7 +526,19 @@ void A64AddressSpace::EmitPrelude() {
+         code.MRS(Xscratch1, oaknut::SystemReg::FPCR);
+         code.STR(Wscratch1, SP, offsetof(StackLayout, save_host_fpcr));
+         code.LDR(Wscratch0, Xstate, offsetof(A64JitState, fpcr));
+-        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++        if (conf.nx2_lazy_fpsr) {
++            // NX2: write FPCR only when the guest's differs from the host's (MSR FPCR stalls).
++            oaknut::Label same_fpcr;
++            code.CMP(Wscratch0, Wscratch1);
++            code.B(EQ, same_fpcr);
++            code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++            code.l(same_fpcr);
++        } else {
++            code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++        }
++        if (conf.nx2_lazy_fpsr) {
++            code.MSR(oaknut::SystemReg::FPSR, XZR);
++        }
+ 
+         oaknut::Label step_hr_loop;
+         code.l(step_hr_loop);
+@@ -526,7 +555,11 @@ void A64AddressSpace::EmitPrelude() {
+     {
+         oaknut::Label l_this, l_addr;
+ 
+-        code.LDAR(Wscratch0, Xhalt);
++        if (conf.nx2_plain_halt_check) {
++            code.LDR(Wscratch0, Xhalt);
++        } else {
++            code.LDAR(Wscratch0, Xhalt);
++        }
+         code.CBNZ(Wscratch0, return_from_run_code);
+ 
+         if (conf.enable_cycle_counting) {
+@@ -595,8 +628,25 @@ void A64AddressSpace::EmitPrelude() {
+             code.BL(prelude_info.add_ticks);
+         }
+ 
++        if (conf.nx2_lazy_fpsr) {
++            // NX2 lazy FPSR: the flags raised during the run join the guest's FPSR.
++            code.MRS(Xscratch1, oaknut::SystemReg::FPSR);
++            code.LDR(Wscratch0, Xstate, offsetof(A64JitState, fpsr));
++            code.ORR(Wscratch0, Wscratch0, Wscratch1);
++            code.STR(Wscratch0, Xstate, offsetof(A64JitState, fpsr));
++        }
++
+         code.LDR(Wscratch0, SP, offsetof(StackLayout, save_host_fpcr));
+-        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++        if (conf.nx2_lazy_fpsr) {
++            oaknut::Label same_fpcr;
++            code.MRS(Xscratch1, oaknut::SystemReg::FPCR);
++            code.CMP(Wscratch0, Wscratch1);
++            code.B(EQ, same_fpcr);
++            code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++            code.l(same_fpcr);
++        } else {
++            code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++        }
+ 
+         oaknut::Label exit_hr_loop;
+         code.l(exit_hr_loop);
+@@ -671,6 +721,9 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
+         .coprocessors{},
+ 
+         .very_verbose_debugging_output = conf.very_verbose_debugging_output,
++
++        .nx2_lazy_fpsr = conf.nx2_lazy_fpsr,
++        .nx2_plain_halt_check = conf.nx2_plain_halt_check,
+     };
+ }
+ 
+diff --git a/src/dynarmic/src/dynarmic/backend/arm64/emit_arm64.cpp b/src/dynarmic/src/dynarmic/backend/arm64/emit_arm64.cpp
+index 9b22d7d2e1..9957abc040 100644
+--- a/src/dynarmic/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -201,7 +201,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+ 
+     EmittedBlockInfo ebi;
+ 
+-    FpsrManager fpsr_manager{code, conf.state_fpsr_offset};
++    FpsrManager fpsr_manager{code, conf.state_fpsr_offset, conf.nx2_lazy_fpsr};
+     RegAlloc reg_alloc{code, fpsr_manager, GPR_ORDER, FPR_ORDER};
+     EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, {}};
+ 
+diff --git a/src/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h b/src/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h
+index d234bb0323..7a3dc92157 100644
+--- a/src/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/src/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -233,6 +233,10 @@ struct EmitConfig {
+     bool very_verbose_debugging_output;
+ 
+     u64 cache_generation = 0;
++
++    // NX2 (A64 only): see A64::UserConfig.
++    bool nx2_lazy_fpsr = false;
++    bool nx2_plain_halt_check = false;
+ };
+ 
+ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& emit_conf, FastmemManager& fastmem_manager);
+diff --git a/src/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a64.cpp b/src/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a64.cpp
+index 2752636c1e..20af365444 100644
+--- a/src/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a64.cpp
++++ b/src/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a64.cpp
+@@ -49,7 +49,11 @@ void EmitA64Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Li
+             code.B(LE, fail);
+             EmitBlockLinkRelocation(code, ctx, terminal.next, BlockRelocationType::Branch);
+         } else {
+-            code.LDAR(Wscratch0, Xhalt);
++            if (ctx.conf.nx2_plain_halt_check) {
++                code.LDR(Wscratch0, Xhalt);
++            } else {
++                code.LDAR(Wscratch0, Xhalt);
++            }
+             code.CBNZ(Wscratch0, fail);
+             EmitBlockLinkRelocation(code, ctx, terminal.next, BlockRelocationType::Branch);
+         }
+@@ -130,7 +134,11 @@ void EmitA64Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Ch
+ 
+ void EmitA64Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::CheckHalt terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
+     oaknut::Label fail;
+-    code.LDAR(Wscratch0, Xhalt);
++    if (ctx.conf.nx2_plain_halt_check) {
++        code.LDR(Wscratch0, Xhalt);
++    } else {
++        code.LDAR(Wscratch0, Xhalt);
++    }
+     code.CBNZ(Wscratch0, fail);
+     EmitA64LeafTerminal(code, ctx, terminal.else_, initial_location, is_single_step);
+     code.l(fail);
+diff --git a/src/dynarmic/src/dynarmic/backend/arm64/fpsr_manager.cpp b/src/dynarmic/src/dynarmic/backend/arm64/fpsr_manager.cpp
+index 41fcb9138e..8a1c61a578 100644
+--- a/src/dynarmic/src/dynarmic/backend/arm64/fpsr_manager.cpp
++++ b/src/dynarmic/src/dynarmic/backend/arm64/fpsr_manager.cpp
+@@ -16,11 +16,11 @@ namespace Dynarmic::Backend::Arm64 {
+ 
+ using namespace oaknut::util;
+ 
+-FpsrManager::FpsrManager(oaknut::CodeGenerator& code, std::size_t state_fpsr_offset)
+-        : code{code}, state_fpsr_offset{state_fpsr_offset} {}
++FpsrManager::FpsrManager(oaknut::CodeGenerator& code, std::size_t state_fpsr_offset, bool lazy)
++        : code{code}, state_fpsr_offset{state_fpsr_offset}, lazy{lazy}, fpsr_loaded{lazy} {}
+ 
+ void FpsrManager::Spill() {
+-    if (!fpsr_loaded)
++    if (lazy || !fpsr_loaded)
+         return;
+ 
+     code.LDR(Wscratch0, Xstate, state_fpsr_offset);
+@@ -32,7 +32,7 @@ void FpsrManager::Spill() {
+ }
+ 
+ void FpsrManager::Load() {
+-    if (fpsr_loaded)
++    if (lazy || fpsr_loaded)
+         return;
+ 
+     code.MSR(oaknut::SystemReg::FPSR, XZR);
+diff --git a/src/dynarmic/src/dynarmic/backend/arm64/fpsr_manager.h b/src/dynarmic/src/dynarmic/backend/arm64/fpsr_manager.h
+index c0aca09bab..e9a2f305cd 100644
+--- a/src/dynarmic/src/dynarmic/backend/arm64/fpsr_manager.h
++++ b/src/dynarmic/src/dynarmic/backend/arm64/fpsr_manager.h
+@@ -19,17 +19,22 @@ namespace Dynarmic::Backend::Arm64 {
+ 
+ class FpsrManager {
+ public:
+-    explicit FpsrManager(oaknut::CodeGenerator& code, std::size_t state_fpsr_offset);
++    explicit FpsrManager(oaknut::CodeGenerator& code, std::size_t state_fpsr_offset, bool lazy = false);
+ 
+     void Spill();
+     void Load();
+-    void Overwrite() { fpsr_loaded = false; }
++    void Overwrite() {
++        if (!lazy)
++            fpsr_loaded = false;
++    }
+ 
+     void GetFpsr(oaknut::WReg);
+ 
+ private:
+     oaknut::CodeGenerator& code;
+     std::size_t state_fpsr_offset;
++    // NX2 lazy FPSR: the host FPSR always holds the pending flags (set up by the prelude).
++    bool lazy = false;
+     bool fpsr_loaded = false;
+ };
+ 
+diff --git a/src/dynarmic/src/dynarmic/interface/A64/config.h b/src/dynarmic/src/dynarmic/interface/A64/config.h
+index 0be9ffa592..45816da77e 100644
+--- a/src/dynarmic/src/dynarmic/interface/A64/config.h
++++ b/src/dynarmic/src/dynarmic/interface/A64/config.h
+@@ -372,6 +372,15 @@ struct UserConfig {
+     std::uint64_t nx2_cntpct_factor_hi = 0;
+     std::uint64_t nx2_cntpct_factor_lo = 0;
+ 
++    /// NX2 (arm64 backend): the host FPSR holds the guest's pending cumulative flags for a whole
++    /// run (cleared at entry, merged into the state at exit) instead of being cleared before and
++    /// read after every stretch of FP code: MSR FPSR stalls the pipeline. Flags raised by host
++    /// code the JIT calls (memory fallbacks, callbacks) can then reach the guest's FPSR.
++    bool nx2_lazy_fpsr = false;
++    /// NX2 (arm64 backend): halt checks read the halt word with LDR instead of LDAR. The exit
++    /// path still reads it with acquire semantics.
++    bool nx2_plain_halt_check = false;
++
+     /// x64 wall-clock counter: use the high half of fenced RDTSC times this Q0.64 scale.
+     /// A null factor or nonzero mode uses GetCNTPCT instead.
+     const std::atomic<std::uint64_t>* inline_cntpct_factor = nullptr;

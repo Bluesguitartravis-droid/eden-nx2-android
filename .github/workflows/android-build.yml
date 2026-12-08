@@ -722,6 +722,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-vsync-pacing.py upstream
 
+      - name: Presents in a row with what the game asked (EDEN_NX2_PRESENT_BURST)
+        shell: bash
+        run: python3 scripts/apply-nx2-present-burst.py upstream
+
       - name: Balanced fences without the DMA copy wait (EDEN_NX2_DMA_COPY_FINISH)
         shell: bash
         run: python3 scripts/apply-nx2-dma-copy-finish.py upstream

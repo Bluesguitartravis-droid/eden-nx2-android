@@ -1,0 +1,65 @@
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
+index 1b02ad1fe4..883b1f3e84 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
+@@ -10,7 +10,11 @@ namespace Shader::Backend::SPIRV {
+ namespace {
+ Id Decorate(EmitContext& ctx, IR::Inst* inst, Id op) {
+     const auto flags{inst->Flags<IR::FpControl>()};
+-    if (flags.no_contraction) {
++    // NX2 (EDEN_NX2_FS_CONTRACT): vertex-side stages keep it, so a position computed by two
++    // pipelines (a depth prepass and the colour pass) stays bit-identical.
++    const bool contract{ctx.profile.nx2_fs_contraction &&
++                        (ctx.stage == Stage::Fragment || ctx.stage == Stage::Compute)};
++    if (flags.no_contraction && !contract) {
+         ctx.Decorate(op, spv::Decoration::NoContraction);
+     }
+     return op;
+diff --git a/src/shader_recompiler/profile.h b/src/shader_recompiler/profile.h
+index 19500c0c17..3c3a2b523d 100644
+--- a/src/shader_recompiler/profile.h
++++ b/src/shader_recompiler/profile.h
+@@ -42,6 +42,9 @@ struct Profile {
+     bool support_fp16_signed_zero_nan_preserve{};
+     bool support_fp32_signed_zero_nan_preserve{};
+     bool support_fp64_signed_zero_nan_preserve{};
++    /// NX2: fragment and compute shaders leave out NoContraction, so the driver may fuse a
++    /// multiply and an add into one instruction (EDEN_NX2_FS_CONTRACT).
++    bool nx2_fs_contraction{};
+     bool support_explicit_workgroup_layout{};
+     bool support_workgroup_layout_8bit_access{};
+     bool support_workgroup_layout_16bit_access{};
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 7e758aba19..90f0a5815c 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -51,6 +51,7 @@
+ #include "video_core/engines/maxwell_3d.h"
+ #include "video_core/gpu_logging/gpu_logging.h"
+ #include "video_core/memory_manager.h"
++#include "video_core/nx2_live_switch.h"
+ #include "video_core/nx2_perf.h"
+ #include "video_core/nx2_profile.h"
+ #include "video_core/nx2_stutter_trace.h"
+@@ -742,6 +743,21 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
+         .min_ssbo_alignment = device.GetStorageBufferAlignment(),
+         .max_user_clip_distances = device.GetMaxUserClipDistances()
+     };
++    // NX2 float math (patches/nx2-float-relax.patch), read at each game boot. Without
++    // SignedZeroInfNanPreserve the driver may fold x * 0, x + 0 and the like; drivers without
++    // the feature (Qualcomm's own among them) never had it. EDEN_NX2_FP_PRESERVE=1 restores it,
++    // EDEN_NX2_FS_CONTRACT=0 keeps NoContraction in fragment and compute shaders.
++    if (VideoCommon::Nx2LiveSwitch("EDEN_NX2_FP_PRESERVE") != "1") {
++        profile.support_fp16_signed_zero_nan_preserve = false;
++        profile.support_fp32_signed_zero_nan_preserve = false;
++        profile.support_fp64_signed_zero_nan_preserve = false;
++    }
++    profile.nx2_fs_contraction = VideoCommon::Nx2LiveSwitch("EDEN_NX2_FS_CONTRACT") != "0";
++    LOG_INFO(Render_Vulkan,
++             "NX2 float math: signed zero/Inf/NaN preserve {}, contraction in fragment and "
++             "compute shaders {}",
++             profile.support_fp32_signed_zero_nan_preserve ? "on" : "off",
++             profile.nx2_fs_contraction ? "allowed" : "off");
+     profile.support_cooperative_hmma =
+         device.IsCooperativeHmmaSupported() && TestCooperativeHmma(device);
+     profile.support_cooperative_hmma_16x16x16 =

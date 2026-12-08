@@ -771,6 +771,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-mesh-batch.patch"
 
+      - name: Shaders without SignedZeroInfNanPreserve, contraction in fragment and compute (EDEN_NX2_FP_PRESERVE, EDEN_NX2_FS_CONTRACT)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-float-relax.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

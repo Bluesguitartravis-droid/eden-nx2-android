@@ -747,6 +747,14 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/upstream-mesh-fallback-dec.patch"
 
+      # Lichii #2492 (1deca939): an emulated mesh draw's compute dispatch runs at a slot before the
+      # render pass it feeds instead of ending that pass (Ocarina: ~56 such draws a frame). Upstream
+      # does it on MoltenVK only (tile based); EDEN_NX2_MESH_HOIST=1 turns it on for Turnip, =0 off
+      # (live, NX2_MESH_HOIST line every 10 s).
+      - name: Emulated mesh dispatches before the pass they feed (Lichii #2492, EDEN_NX2_MESH_HOIST)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/upstream-mesh-hoist.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

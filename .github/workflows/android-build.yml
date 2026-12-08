@@ -759,6 +759,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-idle-poll-android.py upstream
 
+      - name: Name arm64 JIT blocks for the sampler (EDEN_NX2_JIT_SYMBOLS=1)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-arm64-jit-profile.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

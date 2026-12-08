@@ -755,6 +755,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/upstream-mesh-hoist.patch"
 
+      - name: Guest cores poll 100 us before sleeping on Android too (EDEN_NX2_IDLE_SPIN_US)
+        shell: bash
+        run: python3 scripts/apply-nx2-idle-poll-android.py upstream
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

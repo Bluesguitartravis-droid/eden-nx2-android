@@ -730,6 +730,10 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-bananza-preflush.py upstream
 
+      - name: Turnip gets no unbacked sparse images
+        shell: bash
+        run: python3 scripts/apply-nx2-turnip-backed-sparse.py upstream
+
       - name: Balanced fences without the DMA copy wait (EDEN_NX2_DMA_COPY_FINISH)
         shell: bash
         run: python3 scripts/apply-nx2-dma-copy-finish.py upstream

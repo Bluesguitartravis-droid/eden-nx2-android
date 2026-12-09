@@ -795,6 +795,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-hoist-pass.patch"
 
+      - name: Measuring switch, waits for idle drop payload-only GPU syncs (EDEN_NX2_PAYLOAD_GPU_SYNC=0, off by default)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-payload-sync.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

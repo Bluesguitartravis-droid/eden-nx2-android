@@ -1,0 +1,87 @@
+diff --git a/src/video_core/query_cache/query_cache.h b/src/video_core/query_cache/query_cache.h
+index 4a9d1377bc..d72fe98958 100644
+--- a/src/video_core/query_cache/query_cache.h
++++ b/src/video_core/query_cache/query_cache.h
+@@ -26,6 +26,7 @@
+ #include "video_core/engines/maxwell_3d.h"
+ #include "video_core/gpu.h"
+ #include "video_core/gpu_split.h"
++#include "video_core/nx2_live_switch.h"
+ #include "video_core/host1x/gpu_device_memory_manager.h"
+ #include "video_core/memory_manager.h"
+ #include "video_core/nx2.h"
+@@ -78,6 +79,12 @@ public:
+         }
+     }
+ 
++    size_t DropPendingSync() override {
++        const size_t dropped = pending_sync.size();
++        pending_sync.clear();
++        return dropped;
++    }
++
+     bool HasPendingSync() const override {
+         return !pending_sync.empty();
+     }
+@@ -628,6 +635,45 @@ void QueryCacheBase<Traits>::NotifyWFI() {
+     if (!should_sync) {
+         return;
+     }
++    // NX2 payload GPU sync (patches/nx2-payload-sync.patch; measuring, live): at 0, a wait for
++    // idle with only payload values pending drops their GPU-side copies instead of ending the
++    // render pass for two barriers and a copy (~39 a frame in Ocarina's Kokiri Forest on Turnip).
++    // Guest memory already has the values (written at once, or at their fence).
++    {
++        static std::atomic<s64> checked{-1};
++        static std::atomic<bool> gpu_sync{true};
++        static std::atomic<u64> waits{}, payload_only{}, dropped_values{};
++        static std::atomic<s64> reported{};
++        const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
++                            std::chrono::steady_clock::now().time_since_epoch())
++                            .count();
++        if (checked.exchange(now, std::memory_order_relaxed) != now) {
++            gpu_sync.store(VideoCommon::Nx2LiveSwitch("EDEN_NX2_PAYLOAD_GPU_SYNC") != "0",
++                           std::memory_order_relaxed);
++        }
++        if (now - reported.load(std::memory_order_relaxed) >= 10) {
++            reported.store(now, std::memory_order_relaxed);
++            LOG_INFO(HW_GPU,
++                     "NX2_PAYLOAD_GPU_SYNC 10 s: {} waits for idle with syncs pending, {} with "
++                     "payload values only, {} values dropped (EDEN_NX2_PAYLOAD_GPU_SYNC={})",
++                     waits.exchange(0), payload_only.exchange(0), dropped_values.exchange(0),
++                     gpu_sync.load(std::memory_order_relaxed) ? 1 : 0);
++        }
++        waits.fetch_add(1, std::memory_order_relaxed);
++        auto* const payload_streamer = impl->streamers[static_cast<size_t>(QueryType::Payload)];
++        bool others = false;
++        impl->ForEachStreamer([&](StreamerInterface* streamer) {
++            others |= streamer != payload_streamer && streamer->HasPendingSync();
++        });
++        if (!others && payload_streamer != nullptr) {
++            payload_only.fetch_add(1, std::memory_order_relaxed);
++            if (!gpu_sync.load(std::memory_order_relaxed)) {
++                dropped_values.fetch_add(payload_streamer->DropPendingSync(),
++                                         std::memory_order_relaxed);
++                return;
++            }
++        }
++    }
+ 
+     impl->ForEachStreamer([](StreamerInterface* streamer) { streamer->PresyncWrites(); });
+     impl->runtime.Barriers(true);
+diff --git a/src/video_core/query_cache/query_stream.h b/src/video_core/query_cache/query_stream.h
+index 954965250e..12066275c6 100644
+--- a/src/video_core/query_cache/query_stream.h
++++ b/src/video_core/query_cache/query_stream.h
+@@ -60,6 +60,11 @@ public:
+     /// The query WriteCounter just built is synced by its caller.
+     virtual void ForgetPendingSync([[maybe_unused]] size_t query_id) {}
+ 
++    /// NX2 payload GPU sync (measuring): drops the pending syncs; returns how many there were.
++    virtual size_t DropPendingSync() {
++        return 0;
++    }
++
+     virtual size_t WriteCounter(VAddr address, bool has_timestamp, u32 value,
+                                 std::optional<u32> subreport = std::nullopt) = 0;
+ 

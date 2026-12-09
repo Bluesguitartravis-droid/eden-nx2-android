@@ -1,0 +1,39 @@
+diff --git a/src/video_core/renderer_vulkan/vk_query_cache.cpp b/src/video_core/renderer_vulkan/vk_query_cache.cpp
+index de3cfb1969..94b083f4eb 100644
+--- a/src/video_core/renderer_vulkan/vk_query_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_query_cache.cpp
+@@ -194,6 +194,23 @@ bool Nx2ZpassSkip() {
+     return skip.load(std::memory_order_relaxed);
+ }
+ 
++// NX2 tiler WFI (patches/nx2-tiler-wfi.patch): on tiler drivers PresyncWrites drops the samples
++// streamer's syncs, yet each wait for idle with one pending still ended the render pass, paused
++// the running query and recorded two full barriers (~21 a frame in Kokiri Forest). With
++// EDEN_NX2_TILER_WFI (live, default on) such a driver keeps no pending sync. =0: as before.
++bool Nx2TilerWfiSkip() {
++    static std::atomic<s64> checked{-1};
++    static std::atomic<bool> skip{true};
++    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    if (checked.exchange(now, std::memory_order_relaxed) != now) {
++        skip.store(VideoCommon::Nx2LiveSwitch("EDEN_NX2_TILER_WFI") != "0",
++                   std::memory_order_relaxed);
++    }
++    return skip.load(std::memory_order_relaxed);
++}
++
+ class SamplesStreamer : public BaseStreamer {
+ public:
+     explicit SamplesStreamer(size_t id_, QueryCacheRuntime& runtime_,
+@@ -505,7 +522,9 @@ public:
+         ApplyBankOp(new_query, [](SamplesQueryBank* bank, size_t start, size_t amount) {
+             bank->AddReference(amount);
+         });
+-        pending_sync.push_back(index);
++        if (!(IsTilerQueryDriver(device.GetDriverID()) && Nx2TilerWfiSkip())) {
++            pending_sync.push_back(index);
++        }
+         pending_flush_queries.push_back(index);
+         return index;
+     }

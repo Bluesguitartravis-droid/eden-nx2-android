@@ -787,6 +787,14 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-zpass-reuse.patch"
 
+      - name: Tiler drivers keep no occlusion syncs pending, so waits for idle leave the render pass alone (EDEN_NX2_TILER_WFI)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-tiler-wfi.patch"
+
+      - name: Hoist slot at every render pass for the first mesh draw (EDEN_NX2_MESH_HOIST_PASS, off by default), copy callers in the pass-end profile
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-hoist-pass.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

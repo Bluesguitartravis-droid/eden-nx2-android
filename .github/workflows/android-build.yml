@@ -783,6 +783,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-zpass-skip.patch"
 
+      - name: Occlusion counts measured on one frame in N, the others reuse them (EDEN_NX2_ZPASS_REUSE, live)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-zpass-reuse.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

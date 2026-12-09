@@ -1,0 +1,264 @@
+diff --git a/src/video_core/nx2_zpass_reuse.h b/src/video_core/nx2_zpass_reuse.h
+new file mode 100644
+index 0000000000..ec5687184a
+--- /dev/null
++++ b/src/video_core/nx2_zpass_reuse.h
+@@ -0,0 +1,142 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// NX2 Z-pass reuse (patches/nx2-zpass-reuse.patch). Ocarina of Time reads ~2,500 occlusion counts
++// a frame back on the CPU for its own culling; on Adreno each host query costs a ZPASS_DONE event
++// pair (~10 ms a frame in Kokiri Forest). EDEN_NX2_ZPASS_REUSE=N (live) measures them on one frame
++// in N; on the others a report takes the count its address last landed with. A count of 0 (or
++// none recent) reports as visible unless EDEN_NX2_ZPASS_REUSE_ZERO=keep, so by default a reused
++// report can only draw more, never hide what is on screen.
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdlib>
++#include <mutex>
++#include <algorithm>
++#include <string>
++
++#include "common/common_types.h"
++#include "common/container/unordered_map.h"
++#include "common/logging.h"
++#include "video_core/nx2_live_switch.h"
++
++namespace VideoCommon::Nx2ZpassReuse {
++
++/// The renderer's frame (RasterizerVulkan::render_trace_frame).
++inline std::atomic<u64> g_render_frame{0};
++
++/// What a report with no recent count reads: enough samples to count as visible.
++constexpr u64 VISIBLE_SAMPLES = 0x1000;
++
++struct Mode {
++    u32 every{};    ///< Measure on one frame in this many; 0 or 1 measures every frame.
++    bool keep_zero{};
++};
++
++inline Mode Current() {
++    static std::atomic<s64> checked{-1};
++    static std::atomic<u32> every{0};
++    static std::atomic<bool> keep_zero{false};
++    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    if (checked.exchange(now, std::memory_order_relaxed) != now) {
++        const std::string value = Nx2LiveSwitch("EDEN_NX2_ZPASS_REUSE");
++        every.store(static_cast<u32>(std::strtoul(value.c_str(), nullptr, 10)),
++                    std::memory_order_relaxed);
++        keep_zero.store(Nx2LiveSwitch("EDEN_NX2_ZPASS_REUSE_ZERO") == "keep",
++                        std::memory_order_relaxed);
++    }
++    return Mode{every.load(std::memory_order_relaxed), keep_zero.load(std::memory_order_relaxed)};
++}
++
++/// Whether the Z-pass counts started now are measured on the host GPU.
++inline bool MeasureNow() {
++    const u32 every = Current().every;
++    return every <= 1 || g_render_frame.load(std::memory_order_relaxed) % every == 0;
++}
++
++class Table {
++public:
++    static Table& Get() {
++        static Table table;
++        return table;
++    }
++
++    /// A measured count landed in guest memory.
++    void Note(DAddr address, u64 value) {
++        const u64 frame = g_render_frame.load(std::memory_order_relaxed);
++        std::scoped_lock lock{mutex};
++        entries.insert_or_assign(address, Entry{value, frame});
++        ++landed;
++        if (entries.size() > 65536 && frame - pruned_frame > 600) {
++            pruned_frame = frame;
++            boost::unordered::erase_if(entries, [frame](const auto& entry) {
++                return frame - entry.second.frame > 600;
++            });
++        }
++    }
++
++    /// The count a report at this address reads when it was not measured.
++    u64 Reuse(DAddr address) {
++        const Mode mode = Current();
++        const u64 frame = g_render_frame.load(std::memory_order_relaxed);
++        // A count lands a few frames after it was measured.
++        const u64 fresh_frames = u64{(std::max)(mode.every, 1U)} + 4;
++        u64 value = VISIBLE_SAMPLES;
++        std::scoped_lock lock{mutex};
++        const auto it = entries.find(address);
++        if (it == entries.end() || frame - it->second.frame > fresh_frames) {
++            ++unknown;
++        } else if (it->second.value != 0) {
++            value = it->second.value;
++            ++hits;
++        } else if (mode.keep_zero) {
++            value = 0;
++            ++zeros_kept;
++        } else {
++            ++zeros_visible;
++        }
++        Report(frame);
++        return value;
++    }
++
++    void NoteMeasured() {
++        std::scoped_lock lock{mutex};
++        ++measured;
++    }
++
++private:
++    struct Entry {
++        u64 value;
++        u64 frame;
++    };
++
++    void Report(u64 frame) {
++        const auto now = std::chrono::steady_clock::now();
++        if (now - reported_at < std::chrono::seconds{10}) {
++            return;
++        }
++        reported_at = now;
++        LOG_INFO(HW_GPU,
++                 "NX2_ZPASS_REUSE 10 s: {} counts measured, {} landed; reused {} (last count), "
++                 "{} zero kept, {} zero as visible, {} none recent as visible; frame {}, {} "
++                 "addresses (EDEN_NX2_ZPASS_REUSE={}{})",
++                 measured, landed, hits, zeros_kept, zeros_visible, unknown, frame,
++                 entries.size(), Current().every,
++                 Current().keep_zero ? ", zero kept" : "");
++        measured = landed = hits = zeros_kept = zeros_visible = unknown = 0;
++    }
++
++    std::mutex mutex;
++    Common::unordered_map<DAddr, Entry> entries;
++    std::chrono::steady_clock::time_point reported_at{};
++    u64 pruned_frame{};
++    u64 measured{};
++    u64 landed{};
++    u64 hits{};
++    u64 zeros_kept{};
++    u64 zeros_visible{};
++    u64 unknown{};
++};
++
++} // namespace VideoCommon::Nx2ZpassReuse
+diff --git a/src/video_core/query_cache/query_base.h b/src/video_core/query_cache/query_base.h
+index ab1e528a52..21b034ddad 100644
+--- a/src/video_core/query_cache/query_base.h
++++ b/src/video_core/query_cache/query_base.h
+@@ -17,6 +17,7 @@ enum class QueryFlagBits : u32 {
+     IsInvalidated = 1 << 6,      ///< Indicates the value of th query has been nullified.
+     IsOrphan = 1 << 7,           ///< Indicates the query has not been set by a guest query.
+     IsFence = 1 << 8,            ///< Indicates the query is a fence.
++    Nx2Reused = 1 << 9, ///< NX2 Z-pass reuse: not measured, its count reused.
+ };
+ DECLARE_ENUM_FLAG_OPERATORS(QueryFlagBits)
+ 
+diff --git a/src/video_core/query_cache/query_cache.h b/src/video_core/query_cache/query_cache.h
+index 03e6f02186..727144af12 100644
+--- a/src/video_core/query_cache/query_cache.h
++++ b/src/video_core/query_cache/query_cache.h
+@@ -30,6 +30,7 @@
+ #include "video_core/memory_manager.h"
+ #include "video_core/nx2.h"
+ #include "video_core/nx2_ordered_releases.h"
++#include "video_core/nx2_zpass_reuse.h"
+ #include "video_core/query_cache/bank_base.h"
+ #include "video_core/query_cache/frame_trace.h"
+ #include "video_core/query_cache/query_base.h"
+@@ -488,6 +489,10 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
+         if (!op_mirrored && op_counter_type == QueryType::Payload) {
+             shadow.NoteDirectRelease(op_cpu_addr, op_addr);
+         }
++        if (op_counter_type == QueryType::ZPassPixelCount64 && op_pointer != nullptr &&
++            False(query_base->flags & QueryFlagBits::Nx2Reused)) {
++            VideoCommon::Nx2ZpassReuse::Table::Get().Note(op_cpu_addr, query_base->value);
++        }
+         Tegra::Nx2SemaphoreWaiters::Get().OnWrite(op_cpu_addr, static_cast<u32>(query_base->value));
+         if (const u64 trace = QueryTrace::Sample(QueryTrace::Event::Write)) {
+             const bool wide = True(query_base->flags & QueryFlagBits::HasTimestamp);
+diff --git a/src/video_core/renderer_vulkan/vk_query_cache.cpp b/src/video_core/renderer_vulkan/vk_query_cache.cpp
+index f917ed4810..9332f42b0a 100644
+--- a/src/video_core/renderer_vulkan/vk_query_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_query_cache.cpp
+@@ -23,6 +23,7 @@
+ #include "video_core/engines/maxwell_3d.h"
+ #include "video_core/host1x/gpu_device_memory_manager.h"
+ #include "video_core/nx2_live_switch.h"
++#include "video_core/nx2_zpass_reuse.h"
+ #include "video_core/query_cache/frame_trace.h"
+ #include "video_core/query_cache/query_cache.h"
+ #include "video_core/rasterizer_interface.h"
+@@ -234,6 +235,13 @@ public:
+         if (Nx2ZpassSkip()) {
+             return;
+         }
++        // NX2 Z-pass reuse: decided once per guest count (none running), until its report.
++        if (!nx2_reusing && !current_query && !VideoCommon::Nx2ZpassReuse::MeasureNow()) {
++            nx2_reusing = true;
++        }
++        if (nx2_reusing) {
++            return;
++        }
+ 
+         ReserveHostQuery();
+ 
+@@ -264,6 +272,7 @@ public:
+             PauseCounter();
+         }
+         AbandonCurrentQuery();
++        nx2_reusing = false;
+         std::function<void()> func([this] {
+             amend_value = 0;
+             accumulation_value = 0;
+@@ -469,12 +478,17 @@ public:
+             new_query->flags |= VideoCommon::QueryFlagBits::HasTimestamp;
+         }
+         if (!current_query) {
+-            if (Nx2ZpassSkip()) {
++            if (nx2_reusing) {
++                new_query->value = VideoCommon::Nx2ZpassReuse::Table::Get().Reuse(address);
++                new_query->flags |= VideoCommon::QueryFlagBits::Nx2Reused;
++                nx2_reusing = false;
++            } else if (Nx2ZpassSkip()) {
+                 new_query->value = NX2_ZPASS_SKIP_SAMPLES;
+             }
+             new_query->flags |= VideoCommon::QueryFlagBits::IsFinalValueSynced;
+             return index;
+         }
++        VideoCommon::Nx2ZpassReuse::Table::Get().NoteMeasured();
+         new_query->start_bank_id = current_query->start_bank_id;
+         new_query->size_banks = current_query->size_banks;
+         new_query->start_slot = current_query->start_slot;
+@@ -767,6 +781,7 @@ private:
+     bool accumulation_since_last_sync{};
+     VideoCommon::HostQueryBase* current_query;
+     bool has_started{};
++    bool nx2_reusing{}; ///< NX2 Z-pass reuse: this guest count is not measured.
+     u64 bank_bound_resets{}; ///< Counts CloseCounter dropped once a query outgrew the bank bound.
+     std::mutex flush_guard;
+     std::optional<QueriesPrefixScanPass> queries_prefix_scan_pass;
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index dff3f0a27b..1980d548b3 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -33,6 +33,7 @@
+ #include "common/dkb_frame_trace.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv.h"
+ #include "video_core/nx2_mesh_stats.h"
++#include "video_core/nx2_zpass_reuse.h"
+ #include "shader_recompiler/exception.h"
+ #include "common/logging.h"
+ #include "common/scope_exit.h"
+@@ -5902,6 +5903,7 @@ void RasterizerVulkan::TickFrame() {
+     }
+     frame_dump.TickFrame();
+     ++render_trace_frame;
++    VideoCommon::Nx2ZpassReuse::g_render_frame.store(render_trace_frame, std::memory_order_relaxed);
+     render_trace_draws = 0;
+     render_trace_clears = 0;
+     if (Common::DkbFrameTrace::Enabled()) {

@@ -775,7 +775,7 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-float-relax.patch"
 
-      - name: FSR keeps its history across the game's resolution steps (EDEN_NX2_FSR_DYNAMIC)
+      - name: FSR keeps its history across the game's resolution steps, padded scene jitter (EDEN_NX2_FSR_DYNAMIC, EDEN_NX2_OOT_PADDED_SCENE)
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-fsr-dynamic-res.patch"
 

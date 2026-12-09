@@ -140,3 +140,62 @@ index e184023c05..e93bd7ace2 100644
          }
          state.effects = std::make_unique<OcarinaEffects>(state.device, state.allocator, extent);
      }
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index ab4a81a74e..dff3f0a27b 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1726,6 +1726,13 @@ void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline) {
+     }
+     // The game draws Navi's glow, fireflies and dust right after the fog. They write no depth and
+     // move on their own, so FSR must not take them from its history. DLSS doesn't use the mask.
++    // NX2 padded scene (patches/nx2-fsr-dynamic-res.patch): at its 854x480 floor the game draws
++    // the scene into an 864x480 target, which FSR already takes; jitter it and mark its effects
++    // there too. EDEN_NX2_OOT_PADDED_SCENE=0 (app start): only the exact size.
++    static const bool nx2_padded_scene = [] {
++        const char* value = std::getenv("EDEN_NX2_OOT_PADDED_SCENE");
++        return value == nullptr || value[0] != '0';
++    }();
+     constexpr u64 fog_fragment = 0x3ddfb1d7a854c849ULL;
+     if (hashes[5] == fog_fragment && oot_live_dlss && OcarinaTemporalEnabled() &&
+         oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr &&
+@@ -1734,8 +1741,10 @@ void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline) {
+         if (scene_id) {
+             const auto& scene = texture_cache.GetImageView(scene_id);
+             if (scene.format == VideoCore::Surface::PixelFormat::B10G11R11_FLOAT &&
+-                scene.size.width == oot_motion.extent.width &&
+-                scene.size.height == oot_motion.extent.height && !scene.IsRescaled() &&
++                (nx2_padded_scene ? oot_motion.SceneSized(scene.size.width, scene.size.height)
++                                  : scene.size.width == oot_motion.extent.width &&
++                                        scene.size.height == oot_motion.extent.height) &&
++                !scene.IsRescaled() &&
+                 scene.range == VideoCommon::SubresourceRange{}) {
+                 oot_effects_scene = scene.Handle(Shader::TextureType::Color2D);
+                 oot_effects_address = scene.gpu_addr;
+@@ -5426,6 +5435,13 @@ void RasterizerVulkan::ApplyOcarinaFacts(const OcarinaDrawFacts& facts) {
+ 
+ void RasterizerVulkan::UpdateOcarinaJitter() {
+     std::array<f32, 2> want{};
++    // NX2 padded scene (patches/nx2-fsr-dynamic-res.patch): at its 854x480 floor the game draws
++    // the scene into an 864x480 target, which FSR already takes; jitter it and mark its effects
++    // there too. EDEN_NX2_OOT_PADDED_SCENE=0 (app start): only the exact size.
++    static const bool nx2_padded_scene = [] {
++        const char* value = std::getenv("EDEN_NX2_OOT_PADDED_SCENE");
++        return value == nullptr || value[0] != '0';
++    }();
+     // Only while FSR replaced the previous frame's upscale: a frame the game upscales itself
+     // would show the offset as a shake. Only draws that depth-test against the scene depth at
+     // the scene size, so a depth pre-pass and the colour passes move together; shadow maps,
+@@ -5437,8 +5453,11 @@ void RasterizerVulkan::UpdateOcarinaJitter() {
+         const auto& targets = texture_cache.GetRenderTargets();
+         if (targets.depth_buffer_id) {
+             const auto& depth = texture_cache.GetImageView(targets.depth_buffer_id);
+-            if (depth.size.width == oot_motion.extent.width &&
+-                depth.size.height == oot_motion.extent.height && !depth.IsRescaled()) {
++            const bool scene_sized =
++                nx2_padded_scene ? oot_motion.SceneSized(depth.size.width, depth.size.height)
++                                 : depth.size.width == oot_motion.extent.width &&
++                                       depth.size.height == oot_motion.extent.height;
++            if (scene_sized && !depth.IsRescaled()) {
+                 // AMD's phase count for the last FSR frame's scale.
+                 const u32 index = static_cast<u32>(render_trace_frame % oot_jitter_phases) + 1;
+                 const auto driver = device.GetDriverID();

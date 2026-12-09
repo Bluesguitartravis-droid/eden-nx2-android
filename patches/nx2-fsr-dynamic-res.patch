@@ -1,0 +1,142 @@
+diff --git a/src/video_core/renderer_vulkan/vk_fsr3_upscaler.cpp b/src/video_core/renderer_vulkan/vk_fsr3_upscaler.cpp
+index 88c58e1297..c5ca9065ec 100644
+--- a/src/video_core/renderer_vulkan/vk_fsr3_upscaler.cpp
++++ b/src/video_core/renderer_vulkan/vk_fsr3_upscaler.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <algorithm>
+ #include <cfloat>
++#include <chrono>
+ #include <cmath>
+ #include <cstring>
+ #include <numbers>
+@@ -13,6 +14,7 @@
+ #include "common/div_ceil.h"
+ #include "common/logging.h"
+ #include "video_core/fsr.h"
++#include "video_core/nx2_live_switch.h"
+ #include "video_core/host_shaders/fsr3_upscaler_accumulate_comp_spv.h"
+ #include "video_core/host_shaders/fsr3_upscaler_accumulate_sharpen_comp_spv.h"
+ #include "video_core/host_shaders/fsr3_upscaler_luma_instability_comp_spv.h"
+@@ -444,6 +446,7 @@ void Fsr3Upscaler::CreateResources(VkExtent2D render_size, VkExtent2D upscale_si
+     unit_exposure = CreateTexture(VK_FORMAT_R32G32B32A32_SFLOAT, 1, 1);
+     output = CreateTexture(VK_FORMAT_R16G16B16A16_SFLOAT, uw, uh);
+     render_extent = render_size;
++    allocated_extent = render_size;
+     upscale_extent = upscale_size;
+     first_execution = true;
+     frame_parity = 0;
+@@ -451,14 +454,48 @@ void Fsr3Upscaler::CreateResources(VkExtent2D render_size, VkExtent2D upscale_si
+ }
+ 
+ void Fsr3Upscaler::Upscale(const Inputs& in) {
+-    if (!output.image || in.render_size.width != render_extent.width ||
+-        in.render_size.height != render_extent.height ||
+-        in.upscale_size.width != upscale_extent.width ||
+-        in.upscale_size.height != upscale_extent.height) {
++    // NX2 FSR dynamic resolution (patches/nx2-fsr-dynamic-res.patch): the render-size images are
++    // FSR's max render size, so a game stepping its own resolution keeps the history, as the SDK
++    // does within maxRenderSize. EDEN_NX2_FSR_DYNAMIC=0 makes new images at every size change.
++    const bool dynamic = VideoCommon::Nx2LiveSwitch("EDEN_NX2_FSR_DYNAMIC") != "0";
++    const bool same_upscale = output.image && in.upscale_size.width == upscale_extent.width &&
++                              in.upscale_size.height == upscale_extent.height;
++    const bool fits = dynamic ? in.render_size.width <= allocated_extent.width &&
++                                    in.render_size.height <= allocated_extent.height
++                              : in.render_size.width == allocated_extent.width &&
++                                    in.render_size.height == allocated_extent.height;
++    if (!same_upscale || !fits) {
+         if (output.image) {
+             scheduler.Finish(); // the old images may still be in use
+         }
+-        CreateResources(in.render_size, in.upscale_size);
++        VkExtent2D size = in.render_size;
++        if (dynamic) {
++            // Room for the usual dynamic resolution steps (Ocarina: 854x480 to 1440x810 for a
++            // 1920x1080 output), and never less than before at this output size.
++            size.width = (std::max)(size.width, in.upscale_size.width * 3 / 4);
++            size.height = (std::max)(size.height, in.upscale_size.height * 3 / 4);
++            if (same_upscale) {
++                size.width = (std::max)(size.width, allocated_extent.width);
++                size.height = (std::max)(size.height, allocated_extent.height);
++            }
++        }
++        CreateResources(size, in.upscale_size);
++    } else if (in.render_size.width != render_extent.width ||
++               in.render_size.height != render_extent.height) {
++        ++nx2_size_changes;
++    }
++    render_extent = in.render_size;
++    if (const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
++                            std::chrono::steady_clock::now().time_since_epoch())
++                            .count();
++        nx2_size_changes != 0 && now - nx2_reported_at >= 10) {
++        nx2_reported_at = now;
++        LOG_INFO(Render_Vulkan,
++                 "NX2_FSR_DYNAMIC: {} render size changes kept the history (now {}x{}, images "
++                 "{}x{})",
++                 nx2_size_changes, render_extent.width, render_extent.height,
++                 allocated_extent.width, allocated_extent.height);
++        nx2_size_changes = 0;
+     }
+     const bool first = first_execution;
+     const bool reset = in.reset || first;
+@@ -475,7 +512,8 @@ void Fsr3Upscaler::Upscale(const Inputs& in) {
+     constants.previous_render_size = first ? constants.render_size : previous_render_size;
+     constants.upscale_size = {uw, uh};
+     constants.previous_upscale_size = first ? constants.upscale_size : previous_upscale_size;
+-    constants.max_render_size = constants.render_size;
++    constants.max_render_size = {static_cast<s32>(allocated_extent.width),
++                                 static_cast<s32>(allocated_extent.height)};
+     constants.max_upscale_size = constants.upscale_size;
+     {
+         const f32 near_plane = CAMERA_NEAR;
+diff --git a/src/video_core/renderer_vulkan/vk_fsr3_upscaler.h b/src/video_core/renderer_vulkan/vk_fsr3_upscaler.h
+index 37bca681de..35be91e8f5 100644
+--- a/src/video_core/renderer_vulkan/vk_fsr3_upscaler.h
++++ b/src/video_core/renderer_vulkan/vk_fsr3_upscaler.h
+@@ -112,8 +112,11 @@ private:
+     Texture unit_exposure;
+     Texture output;
+ 
+-    VkExtent2D render_extent{};
++    VkExtent2D render_extent{};    ///< This frame's render size.
++    VkExtent2D allocated_extent{}; ///< The render-size images' size (FSR's max render size).
+     VkExtent2D upscale_extent{};
++    u32 nx2_size_changes{}; ///< Render size changes kept without new images (NX2 FSR dynamic).
++    s64 nx2_reported_at{};
+     std::array<s32, 2> previous_render_size{};
+     std::array<s32, 2> previous_upscale_size{};
+     std::array<f32, 2> previous_jitter{};
+diff --git a/src/video_core/renderer_vulkan/vk_ocarina_camera_motion.cpp b/src/video_core/renderer_vulkan/vk_ocarina_camera_motion.cpp
+index e184023c05..e93bd7ace2 100644
+--- a/src/video_core/renderer_vulkan/vk_ocarina_camera_motion.cpp
++++ b/src/video_core/renderer_vulkan/vk_ocarina_camera_motion.cpp
+@@ -799,6 +799,8 @@ struct OcarinaUpscaler::Impl {
+     vk::Sampler linear_sampler;
+     std::optional<u64> composited_frame;
+     std::unique_ptr<OcarinaEffects> effects;
++    /// Effects images of an earlier render size, kept until the GPU is done with them.
++    std::vector<std::pair<std::unique_ptr<OcarinaEffects>, u64>> retired_effects;
+     std::unique_ptr<OcarinaEffectsPass<1>> effects_base_pass;
+     std::unique_ptr<OcarinaEffectsPass<2>> effects_mark_pass;
+     std::unique_ptr<OcarinaEffectsPass<3>> effects_bias_pass;
+@@ -886,10 +888,18 @@ void OcarinaUpscaler::SaveEffectsBase(VkImageView scene, VkExtent2D extent, u64
+         state.effects_bias_pass = std::make_unique<OcarinaEffectsPass<3>>(
+             state.device, state.scheduler, state.pool, OCARINA_DLSS_BIAS_COMP_SPV);
+     }
++    std::erase_if(state.retired_effects,
++                  [&](const auto& entry) { return state.scheduler.IsFree(entry.second); });
+     if (!state.effects || state.effects->extent.width != extent.width ||
+         state.effects->extent.height != extent.height) {
+         if (state.effects) {
+-            state.scheduler.Finish(); // the old images may still be in use
++            // NX2 FSR dynamic resolution: no wait for the GPU at each resolution step.
++            if (VideoCommon::Nx2LiveSwitch("EDEN_NX2_FSR_DYNAMIC") != "0") {
++                state.retired_effects.emplace_back(std::move(state.effects),
++                                                   state.scheduler.CurrentTick());
++            } else {
++                state.scheduler.Finish(); // the old images may still be in use
++            }
+         }
+         state.effects = std::make_unique<OcarinaEffects>(state.device, state.allocator, extent);
+     }

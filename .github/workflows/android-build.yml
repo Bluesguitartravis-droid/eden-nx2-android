@@ -779,6 +779,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-fsr-dynamic-res.patch"
 
+      - name: Measuring switch, host occlusion queries off (EDEN_NX2_ZPASS_SKIP, off by default)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-zpass-skip.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

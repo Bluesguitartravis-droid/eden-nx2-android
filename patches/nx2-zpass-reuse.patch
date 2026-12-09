@@ -1,16 +1,17 @@
 diff --git a/src/video_core/nx2_zpass_reuse.h b/src/video_core/nx2_zpass_reuse.h
 new file mode 100644
-index 0000000000..ec5687184a
+index 0000000000..0c022dab46
 --- /dev/null
 +++ b/src/video_core/nx2_zpass_reuse.h
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,159 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// NX2 Z-pass reuse (patches/nx2-zpass-reuse.patch). Ocarina of Time reads ~2,500 occlusion counts
 +// a frame back on the CPU for its own culling; on Adreno each host query costs a ZPASS_DONE event
-+// pair (~10 ms a frame in Kokiri Forest). EDEN_NX2_ZPASS_REUSE=N (live) measures them on one frame
-+// in N; on the others a report takes the count its address last landed with. A count of 0 (or
-+// none recent) reports as visible unless EDEN_NX2_ZPASS_REUSE_ZERO=keep, so by default a reused
-+// report can only draw more, never hide what is on screen.
++// pair (~10 ms a frame in Kokiri Forest). EDEN_NX2_ZPASS_REUSE=N (live) measures one count in N
++// on the host GPU, rotating by place in the frame's order (report addresses move every frame);
++// the others take the count their place last landed with. A count of 0 (or none recent) reports
++// as visible unless EDEN_NX2_ZPASS_REUSE_ZERO=keep, so by default a reused count can only draw
++// more, never hide what is on screen.
 +#pragma once
 +
 +#include <atomic>
@@ -19,6 +20,7 @@ index 0000000000..ec5687184a
 +#include <mutex>
 +#include <algorithm>
 +#include <string>
++#include <vector>
 +
 +#include "common/common_types.h"
 +#include "common/container/unordered_map.h"
@@ -55,12 +57,6 @@ index 0000000000..ec5687184a
 +    return Mode{every.load(std::memory_order_relaxed), keep_zero.load(std::memory_order_relaxed)};
 +}
 +
-+/// Whether the Z-pass counts started now are measured on the host GPU.
-+inline bool MeasureNow() {
-+    const u32 every = Current().every;
-+    return every <= 1 || g_render_frame.load(std::memory_order_relaxed) % every == 0;
-+}
-+
 +class Table {
 +public:
 +    static Table& Get() {
@@ -68,33 +64,54 @@ index 0000000000..ec5687184a
 +        return table;
 +    }
 +
-+    /// A measured count landed in guest memory.
++    /// Whether the guest count at this place in the frame's order is measured on the host GPU.
++    /// The measured places rotate, so every frame measures one count in N.
++    static bool Measure(u32 ordinal, u64 frame) {
++        const u32 every = Current().every;
++        return every <= 1 || (ordinal + frame) % every == 0;
++    }
++
++    /// A measured count was reported at this address, for this place in the frame's order.
++    void Pending(DAddr address, u32 ordinal) {
++        std::scoped_lock lock{mutex};
++        pending.insert_or_assign(address, ordinal);
++        ++measured;
++    }
++
++    /// A count landed in guest memory.
 +    void Note(DAddr address, u64 value) {
 +        const u64 frame = g_render_frame.load(std::memory_order_relaxed);
 +        std::scoped_lock lock{mutex};
-+        entries.insert_or_assign(address, Entry{value, frame});
-+        ++landed;
-+        if (entries.size() > 65536 && frame - pruned_frame > 600) {
-+            pruned_frame = frame;
-+            boost::unordered::erase_if(entries, [frame](const auto& entry) {
-+                return frame - entry.second.frame > 600;
-+            });
++        const auto it = pending.find(address);
++        if (it == pending.end()) {
++            return;
 +        }
++        const u32 ordinal = it->second;
++        pending.erase(it);
++        if (ordinal >= by_ordinal.size()) {
++            if (ordinal >= MAX_ORDINALS) {
++                return;
++            }
++            by_ordinal.resize(ordinal + 1);
++        }
++        by_ordinal[ordinal] = Entry{value, frame, true};
++        ++landed;
 +    }
 +
-+    /// The count a report at this address reads when it was not measured.
-+    u64 Reuse(DAddr address) {
++    /// The count a report at this place in the frame's order reads when it was not measured:
++    /// the count the same place last landed with, or visible.
++    u64 Reuse(u32 ordinal) {
 +        const Mode mode = Current();
 +        const u64 frame = g_render_frame.load(std::memory_order_relaxed);
 +        // A count lands a few frames after it was measured.
 +        const u64 fresh_frames = u64{(std::max)(mode.every, 1U)} + 4;
 +        u64 value = VISIBLE_SAMPLES;
 +        std::scoped_lock lock{mutex};
-+        const auto it = entries.find(address);
-+        if (it == entries.end() || frame - it->second.frame > fresh_frames) {
++        if (ordinal >= by_ordinal.size() || !by_ordinal[ordinal].valid ||
++            frame - by_ordinal[ordinal].frame > fresh_frames) {
 +            ++unknown;
-+        } else if (it->second.value != 0) {
-+            value = it->second.value;
++        } else if (by_ordinal[ordinal].value != 0) {
++            value = by_ordinal[ordinal].value;
 +            ++hits;
 +        } else if (mode.keep_zero) {
 +            value = 0;
@@ -106,15 +123,13 @@ index 0000000000..ec5687184a
 +        return value;
 +    }
 +
-+    void NoteMeasured() {
-+        std::scoped_lock lock{mutex};
-+        ++measured;
-+    }
-+
 +private:
++    static constexpr u32 MAX_ORDINALS = 65536;
++
 +    struct Entry {
-+        u64 value;
-+        u64 frame;
++        u64 value{};
++        u64 frame{};
++        bool valid{};
 +    };
 +
 +    void Report(u64 frame) {
@@ -123,20 +138,22 @@ index 0000000000..ec5687184a
 +            return;
 +        }
 +        reported_at = now;
++        if (pending.size() > 262144) {
++            pending.clear(); // counts that never landed (a dropped report)
++        }
 +        LOG_INFO(HW_GPU,
 +                 "NX2_ZPASS_REUSE 10 s: {} counts measured, {} landed; reused {} (last count), "
 +                 "{} zero kept, {} zero as visible, {} none recent as visible; frame {}, {} "
-+                 "addresses (EDEN_NX2_ZPASS_REUSE={}{})",
++                 "places (EDEN_NX2_ZPASS_REUSE={}{})",
 +                 measured, landed, hits, zeros_kept, zeros_visible, unknown, frame,
-+                 entries.size(), Current().every,
-+                 Current().keep_zero ? ", zero kept" : "");
++                 by_ordinal.size(), Current().every, Current().keep_zero ? ", zero kept" : "");
 +        measured = landed = hits = zeros_kept = zeros_visible = unknown = 0;
 +    }
 +
 +    std::mutex mutex;
-+    Common::unordered_map<DAddr, Entry> entries;
++    Common::unordered_map<DAddr, u32> pending;
++    std::vector<Entry> by_ordinal;
 +    std::chrono::steady_clock::time_point reported_at{};
-+    u64 pruned_frame{};
 +    u64 measured{};
 +    u64 landed{};
 +    u64 hits{};
@@ -159,7 +176,7 @@ index ab1e528a52..21b034ddad 100644
  DECLARE_ENUM_FLAG_OPERATORS(QueryFlagBits)
  
 diff --git a/src/video_core/query_cache/query_cache.h b/src/video_core/query_cache/query_cache.h
-index 03e6f02186..727144af12 100644
+index 03e6f02186..4a9d1377bc 100644
 --- a/src/video_core/query_cache/query_cache.h
 +++ b/src/video_core/query_cache/query_cache.h
 @@ -30,6 +30,7 @@
@@ -170,19 +187,20 @@ index 03e6f02186..727144af12 100644
  #include "video_core/query_cache/bank_base.h"
  #include "video_core/query_cache/frame_trace.h"
  #include "video_core/query_cache/query_base.h"
-@@ -488,6 +489,10 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
+@@ -488,6 +489,11 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
          if (!op_mirrored && op_counter_type == QueryType::Payload) {
              shadow.NoteDirectRelease(op_cpu_addr, op_addr);
          }
 +        if (op_counter_type == QueryType::ZPassPixelCount64 && op_pointer != nullptr &&
-+            False(query_base->flags & QueryFlagBits::Nx2Reused)) {
++            False(query_base->flags & QueryFlagBits::Nx2Reused) &&
++            VideoCommon::Nx2ZpassReuse::Current().every > 1) {
 +            VideoCommon::Nx2ZpassReuse::Table::Get().Note(op_cpu_addr, query_base->value);
 +        }
          Tegra::Nx2SemaphoreWaiters::Get().OnWrite(op_cpu_addr, static_cast<u32>(query_base->value));
          if (const u64 trace = QueryTrace::Sample(QueryTrace::Event::Write)) {
              const bool wide = True(query_base->flags & QueryFlagBits::HasTimestamp);
 diff --git a/src/video_core/renderer_vulkan/vk_query_cache.cpp b/src/video_core/renderer_vulkan/vk_query_cache.cpp
-index f917ed4810..9332f42b0a 100644
+index f917ed4810..de3cfb1969 100644
 --- a/src/video_core/renderer_vulkan/vk_query_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_query_cache.cpp
 @@ -23,6 +23,7 @@
@@ -193,13 +211,20 @@ index f917ed4810..9332f42b0a 100644
  #include "video_core/query_cache/frame_trace.h"
  #include "video_core/query_cache/query_cache.h"
  #include "video_core/rasterizer_interface.h"
-@@ -234,6 +235,13 @@ public:
+@@ -234,6 +235,20 @@ public:
          if (Nx2ZpassSkip()) {
              return;
          }
 +        // NX2 Z-pass reuse: decided once per guest count (none running), until its report.
-+        if (!nx2_reusing && !current_query && !VideoCommon::Nx2ZpassReuse::MeasureNow()) {
-+            nx2_reusing = true;
++        if (!nx2_reusing && !current_query) {
++            const u64 frame =
++                VideoCommon::Nx2ZpassReuse::g_render_frame.load(std::memory_order_relaxed);
++            if (frame != nx2_frame) {
++                nx2_frame = frame;
++                nx2_next_ordinal = 0;
++            }
++            nx2_ordinal = nx2_next_ordinal++;
++            nx2_reusing = !VideoCommon::Nx2ZpassReuse::Table::Measure(nx2_ordinal, frame);
 +        }
 +        if (nx2_reusing) {
 +            return;
@@ -207,7 +232,7 @@ index f917ed4810..9332f42b0a 100644
  
          ReserveHostQuery();
  
-@@ -264,6 +272,7 @@ public:
+@@ -264,6 +279,7 @@ public:
              PauseCounter();
          }
          AbandonCurrentQuery();
@@ -215,13 +240,13 @@ index f917ed4810..9332f42b0a 100644
          std::function<void()> func([this] {
              amend_value = 0;
              accumulation_value = 0;
-@@ -469,12 +478,17 @@ public:
+@@ -469,12 +485,19 @@ public:
              new_query->flags |= VideoCommon::QueryFlagBits::HasTimestamp;
          }
          if (!current_query) {
 -            if (Nx2ZpassSkip()) {
 +            if (nx2_reusing) {
-+                new_query->value = VideoCommon::Nx2ZpassReuse::Table::Get().Reuse(address);
++                new_query->value = VideoCommon::Nx2ZpassReuse::Table::Get().Reuse(nx2_ordinal);
 +                new_query->flags |= VideoCommon::QueryFlagBits::Nx2Reused;
 +                nx2_reusing = false;
 +            } else if (Nx2ZpassSkip()) {
@@ -230,15 +255,20 @@ index f917ed4810..9332f42b0a 100644
              new_query->flags |= VideoCommon::QueryFlagBits::IsFinalValueSynced;
              return index;
          }
-+        VideoCommon::Nx2ZpassReuse::Table::Get().NoteMeasured();
++        if (VideoCommon::Nx2ZpassReuse::Current().every > 1) {
++            VideoCommon::Nx2ZpassReuse::Table::Get().Pending(address, nx2_ordinal);
++        }
          new_query->start_bank_id = current_query->start_bank_id;
          new_query->size_banks = current_query->size_banks;
          new_query->start_slot = current_query->start_slot;
-@@ -767,6 +781,7 @@ private:
+@@ -767,6 +790,10 @@ private:
      bool accumulation_since_last_sync{};
      VideoCommon::HostQueryBase* current_query;
      bool has_started{};
 +    bool nx2_reusing{}; ///< NX2 Z-pass reuse: this guest count is not measured.
++    u64 nx2_frame{};       ///< NX2 Z-pass reuse: the frame nx2_next_ordinal counts in.
++    u32 nx2_next_ordinal{};
++    u32 nx2_ordinal{};     ///< NX2 Z-pass reuse: the running guest count's place in the frame.
      u64 bank_bound_resets{}; ///< Counts CloseCounter dropped once a query outgrew the bank bound.
      std::mutex flush_guard;
      std::optional<QueriesPrefixScanPass> queries_prefix_scan_pass;

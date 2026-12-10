@@ -803,6 +803,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-handle-nan.patch"
 
+      - name: Per-game performance options in Add-Ons, asked once the first time the game starts
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-perf-addons.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

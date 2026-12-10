@@ -1,0 +1,180 @@
+diff --git a/src/shader_recompiler/environment.h b/src/shader_recompiler/environment.h
+index c46e679f63..84c0dda677 100644
+--- a/src/shader_recompiler/environment.h
++++ b/src/shader_recompiler/environment.h
+@@ -22,6 +22,10 @@ class Inst;
+ 
+ namespace Shader {
+ 
++/// NX2: the hash of the shader this thread is translating (the s1:/s5: hash pipeline build logs
++/// show), for diagnostics; 0 when unknown.
++inline thread_local u64 g_nx2_translating_hash{};
++
+ struct CbufWordKey {
+     u32 index;
+     u32 offset;
+diff --git a/src/shader_recompiler/ir_opt/texture_pass.cpp b/src/shader_recompiler/ir_opt/texture_pass.cpp
+index 6c5fd80ef2..bfcb64e7c0 100644
+--- a/src/shader_recompiler/ir_opt/texture_pass.cpp
++++ b/src/shader_recompiler/ir_opt/texture_pass.cpp
+@@ -8,6 +8,7 @@
+ #include <queue>
+ #include <unordered_map>
+ #include <unordered_set>
++#include <string>
+ #include <vector>
+ #include <bit>
+ #include <optional>
+@@ -804,6 +805,7 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
+         };
+         switch (source->GetOpcode()) {
+         case IR::Opcode::GetCbufU32:
++        case IR::Opcode::GetCbufF32: // its bits (NX2: a float word a NaN test reads)
+         case IR::Opcode::GetCbufU32x2: {
+             const IR::Value index{source->Arg(0)};
+             const IR::Value offset{source->Arg(1)};
+@@ -843,6 +845,7 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
+     case IR::Opcode::VoteAll:
+         return build(0);
+     case IR::Opcode::GetCbufU32:
++    case IR::Opcode::GetCbufF32:
+     case IR::Opcode::LoadStorage32:
+         return load_word(inst, 0);
+     case IR::Opcode::CompositeExtractU32x2:
+@@ -965,6 +968,16 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
+     case IR::Opcode::BitCastU32F32:
+     case IR::Opcode::BitCastF32U32:
+         return build(0);
++    case IR::Opcode::FPIsNan32:
++        // NX2: a NaN has every exponent bit set and a mantissa that isn't zero.
++        if (!build(0)) return false;
++        emit(Op::Immediate);
++        code.push_back(0x7fffffffU);
++        emit(Op::And);
++        emit(Op::Immediate);
++        code.push_back(0x7f800000U);
++        emit(Op::UGt);
++        return true;
+     case IR::Opcode::UndefU1:
+     case IR::Opcode::UndefU32:
+         // Read before any write on some path: no value to compute, take zero.
+@@ -1050,6 +1063,48 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
+     }
+ }
+ 
++// NX2: the expression a handle is computed from, for the warning when no handle program could be
++// built: opcodes with their arguments, immediates and nothing past `depth` levels or `nodes`
++// operations (Identity skipped).
++void DescribeHandle(const IR::Value& value, int depth, int& nodes, std::string& out) {
++    if (value.IsImmediate()) {
++        switch (value.Type()) {
++        case IR::Type::U1:
++            out += value.U1() ? "#true" : "#false";
++            break;
++        case IR::Type::U32:
++            out += fmt::format("#{:#x}", value.U32());
++            break;
++        case IR::Type::F32:
++            out += fmt::format("#{}f", value.F32());
++            break;
++        default:
++            out += "#imm";
++            break;
++        }
++        return;
++    }
++    const IR::Inst* inst{value.InstRecursive()};
++    for (int skip = 0; skip < 16 && inst->GetOpcode() == IR::Opcode::Identity &&
++                       !inst->Arg(0).IsImmediate();
++         ++skip) {
++        inst = inst->Arg(0).InstRecursive();
++    }
++    if (depth <= 0 || --nodes < 0) {
++        out += "...";
++        return;
++    }
++    out += IR::NameOf(inst->GetOpcode());
++    out += '(';
++    for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
++        if (arg != 0) {
++            out += ',';
++        }
++        DescribeHandle(inst->Arg(arg), depth - 1, nodes, out);
++    }
++    out += ')';
++}
++
+ // Programs built while making the texture instructions of the pass running on this thread.
+ thread_local std::vector<std::vector<u32>>* g_handle_programs{};
+ 
+@@ -1375,11 +1430,16 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
+                 const bool pointer_word{!ReachesOutsideLoads(inst.Arg(0), legacy_inst, block)};
+                 static std::atomic<int> warnings{};
+                 if (warnings.fetch_add(1, std::memory_order_relaxed) < 32) {
++                    // NX2: which shader, and what the handle is computed from.
++                    std::string expression;
++                    int nodes{48};
++                    DescribeHandle(inst.Arg(0), 12, nodes, expression);
+                     LOG_WARNING(Shader, "Bindless {} handle not computable per draw (stopped at {}): "
+-                                "taking cbuf{}+{:#x}{}",
++                                "taking cbuf{}+{:#x}{}; shader {:016x}, handle = {}",
+                                 inst.GetOpcode(), g_handle_failure, legacy->index, legacy->offset,
+                                 pointer_word ? ", a pointer: no texture"
+-                                             : ", likely not the texture the shader reads");
++                                             : ", likely not the texture the shader reads",
++                                g_nx2_translating_hash, expression);
+                 }
+                 return TextureInst{
+                     .cbuf = *legacy, .inst = &inst, .block = block, .pointer_word = pointer_word};
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 90f0a5815c..39d1ecabab 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -2933,6 +2933,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
+                 .pools = stage_pools.emplace_back(TakeSparePools()).get(),
+                 .cfg_offset = static_cast<u32>(env.StartAddress() + sizeof(Shader::ProgramHeader)),
+                 .exits_to_dispatcher = index == 0,
++                .hash = key.unique_hashes[index],
+             });
+             translated[index] = &translations.back();
+         }
+@@ -3001,6 +3002,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
+             const u32 cfg_offset{
+                 static_cast<u32>(env.StartAddress() + sizeof(Shader::ProgramHeader))};
+             Shader::Maxwell::Flow::CFG cfg(env, pools.flow_block, cfg_offset, index == 0);
++            Shader::g_nx2_translating_hash = key.unique_hashes[index];
+             return TranslateProgram(pools.inst, pools.block, env, cfg, host_info);
+         };
+         if (!uses_vertex_a || index != 1) {
+@@ -4059,6 +4061,7 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
+         env.Dump(hash, key.unique_hash);
+     }
+ 
++    Shader::g_nx2_translating_hash = key.unique_hash;
+     auto program{TranslateProgram(pools.inst, pools.block, env, cfg, host_info)};
+     {
+         // NX2_COMPUTE: the shape of each compute program (build 164's trace: one Ocarina dispatch
+diff --git a/src/video_core/shader_stage_translation.cpp b/src/video_core/shader_stage_translation.cpp
+index abf5455655..1a0249d1c5 100644
+--- a/src/video_core/shader_stage_translation.cpp
++++ b/src/video_core/shader_stage_translation.cpp
+@@ -23,6 +23,7 @@ void TranslateStages(ShaderJobScheduler& jobs, std::span<StageTranslation> stage
+     ParallelFor(jobs, stages.size(), [&](size_t index) {
+         StageTranslation& stage = stages[index];
+         const auto begin = std::chrono::steady_clock::now();
++        Shader::g_nx2_translating_hash = stage.hash;
+         try {
+             Shader::Maxwell::Flow::CFG cfg{*stage.env, stage.pools->flow_block, stage.cfg_offset,
+                                            stage.exits_to_dispatcher};
+diff --git a/src/video_core/shader_stage_translation.h b/src/video_core/shader_stage_translation.h
+index 29d345bfb4..c503128037 100644
+--- a/src/video_core/shader_stage_translation.h
++++ b/src/video_core/shader_stage_translation.h
+@@ -42,6 +42,7 @@ struct StageTranslation {
+     ShaderPools* pools{};
+     u32 cfg_offset{};
+     bool exits_to_dispatcher{};
++    u64 hash{}; ///< The stage's shader hash, for diagnostics (NX2)
+ 
+     std::optional<Shader::IR::Program> program;
+     std::exception_ptr exception;

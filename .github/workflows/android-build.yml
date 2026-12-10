@@ -799,6 +799,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-payload-sync.patch"
 
+      - name: Handle programs read NaN tests and float constant buffer words; the bindless fallback warning names the shader
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-handle-nan.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

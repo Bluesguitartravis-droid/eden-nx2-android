@@ -1,0 +1,64 @@
+diff --git a/src/video_core/renderer_vulkan/vk_query_cache.cpp b/src/video_core/renderer_vulkan/vk_query_cache.cpp
+index 8eb3fe3d23..f917ed4810 100644
+--- a/src/video_core/renderer_vulkan/vk_query_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_query_cache.cpp
+@@ -3,6 +3,7 @@
+ 
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
++#include <atomic>
+ #include <chrono>
+ #include <cstddef>
+ #include <limits>
+@@ -21,6 +22,7 @@
+ #include "common/logging.h"
+ #include "video_core/engines/maxwell_3d.h"
+ #include "video_core/host1x/gpu_device_memory_manager.h"
++#include "video_core/nx2_live_switch.h"
+ #include "video_core/query_cache/frame_trace.h"
+ #include "video_core/query_cache/query_cache.h"
+ #include "video_core/rasterizer_interface.h"
+@@ -174,6 +176,23 @@ struct HostSyncValues {
+     static constexpr bool GeneratesBaseBuffer = false;
+ };
+ 
++// NX2 Z-pass skip (patches/nx2-zpass-skip.patch), a measuring switch: EDEN_NX2_ZPASS_SKIP=1
++// (live, read once a second) begins no host occlusion queries; every Z-pass report then reads
++// NX2_ZPASS_SKIP_SAMPLES, so the game sees everything as visible. Off by default.
++constexpr u64 NX2_ZPASS_SKIP_SAMPLES = 0x1000;
++bool Nx2ZpassSkip() {
++    static std::atomic<s64> checked{-1};
++    static std::atomic<bool> skip{false};
++    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    if (checked.exchange(now, std::memory_order_relaxed) != now) {
++        skip.store(VideoCommon::Nx2LiveSwitch("EDEN_NX2_ZPASS_SKIP") == "1",
++                   std::memory_order_relaxed);
++    }
++    return skip.load(std::memory_order_relaxed);
++}
++
+ class SamplesStreamer : public BaseStreamer {
+ public:
+     explicit SamplesStreamer(size_t id_, QueryCacheRuntime& runtime_,
+@@ -212,6 +231,9 @@ public:
+         if (has_started) {
+             return;
+         }
++        if (Nx2ZpassSkip()) {
++            return;
++        }
+ 
+         ReserveHostQuery();
+ 
+@@ -447,6 +469,9 @@ public:
+             new_query->flags |= VideoCommon::QueryFlagBits::HasTimestamp;
+         }
+         if (!current_query) {
++            if (Nx2ZpassSkip()) {
++                new_query->value = NX2_ZPASS_SKIP_SAMPLES;
++            }
+             new_query->flags |= VideoCommon::QueryFlagBits::IsFinalValueSynced;
+             return index;
+         }

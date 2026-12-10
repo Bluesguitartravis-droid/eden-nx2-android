@@ -1,0 +1,512 @@
+diff --git a/src/video_core/nx2_mesh_hoist.h b/src/video_core/nx2_mesh_hoist.h
+new file mode 100644
+index 0000000000..f36a0dc5f9
+--- /dev/null
++++ b/src/video_core/nx2_mesh_hoist.h
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// EDEN_NX2_MESH_HOIST: upstream #2492 (emulated mesh dispatches before the pass they feed) on
++// other drivers than MoltenVK.
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <string>
++
++#include "common/common_types.h"
++#include "common/logging.h"
++#include "video_core/nx2_live_switch.h"
++
++namespace VideoCommon::Nx2MeshHoist {
++
++/// Re-read about once a second. 1 hoists on every driver, 0 never, anything else (unset) leaves
++/// upstream's choice (MoltenVK only).
++inline s32 Mode() {
++    static std::atomic<s64> checked{-1};
++    static std::atomic<s32> mode{-1};
++    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    if (checked.exchange(now, std::memory_order_relaxed) != now) {
++        const std::string value = Nx2LiveSwitch("EDEN_NX2_MESH_HOIST");
++        mode.store(value == "1" ? 1 : value == "0" ? 0 : -1, std::memory_order_relaxed);
++    }
++    return mode.load(std::memory_order_relaxed);
++}
++
++inline bool Enabled(bool upstream_default) {
++    const s32 mode = Mode();
++    return mode < 0 ? upstream_default : mode == 1;
++}
++
++/// Recording thread: one emulated mesh dispatch, hoisted or left in its place (and why).
++enum class Outcome : u32 { Hoisted, NoSlot, ReadsTarget, WritesStorage, NotBuilt, Count };
++
++inline void Note(Outcome outcome) {
++    static std::array<std::atomic<u64>, static_cast<size_t>(Outcome::Count)> counts{};
++    counts[static_cast<size_t>(outcome)].fetch_add(1, std::memory_order_relaxed);
++    static std::atomic<s64> reported_at{};
++    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    s64 last = reported_at.load(std::memory_order_relaxed);
++    if (last == 0) {
++        reported_at.compare_exchange_strong(last, now, std::memory_order_relaxed);
++        return;
++    }
++    if (now - last >= 10 &&
++        reported_at.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
++        const auto take = [](Outcome which) {
++            return counts[static_cast<size_t>(which)].exchange(0, std::memory_order_relaxed);
++        };
++        const u64 hoisted = take(Outcome::Hoisted);
++        const u64 no_slot = take(Outcome::NoSlot);
++        const u64 reads = take(Outcome::ReadsTarget);
++        const u64 writes = take(Outcome::WritesStorage);
++        const u64 not_built = take(Outcome::NotBuilt);
++        LOG_INFO(Render_Vulkan,
++                 "NX2_MESH_HOIST {} s: {} emulated mesh dispatches hoisted before their pass; in "
++                 "place: {} no open pass to join, {} draw samples its target, {} program writes "
++                 "storage, {} pipeline not built (EDEN_NX2_MESH_HOIST={})",
++                 now - last, hoisted, no_slot, reads, writes, not_built, Mode());
++    }
++}
++
++} // namespace VideoCommon::Nx2MeshHoist
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index c3dd633efa..754aa0902d 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -915,10 +915,15 @@ bool GraphicsPipeline::ConfigureRender(const BackHalf& half,
+         }
+     }
+     buffer_cache.runtime.Arena().PlayCollected(half.commands, half.stamp);
++    bool mesh_reads_target{};
+     {
+         Profile::Scope scope{Profile::Zone::RenderTargets};
+         texture_cache.UpdateRenderTargets(false);
+         const std::span<const VideoCommon::ImageViewInOut> view_span{views.data(), views.size()};
++        // Only a draw that could join an open slot asks (the slot exists only where hoisting was
++        // on, so a live EDEN_NX2_MESH_HOIST change can't skip this for a hoisted dispatch).
++        mesh_reads_target = mesh_emulation && scheduler.HasHoistSlot() &&
++                            texture_cache.SamplesRenderTarget(view_span);
+         texture_cache.CheckFeedbackLoop(view_span);
+         CheckColorFeedbackLoop(view_span, stages_present, fragment_entry);
+         if (scheduler.HasFragmentBarrier() &&
+@@ -930,7 +935,7 @@ bool GraphicsPipeline::ConfigureRender(const BackHalf& half,
+         return false;
+     }
+     Profile::Scope scope{Profile::Zone::ConfigureDraw};
+-    return ConfigureDraw(rescaling, render_area, nullptr);
++    return ConfigureDraw(rescaling, render_area, nullptr, mesh_reads_target);
+ }
+ 
+ u64 KeptGraphicsStages::Bytes() const noexcept {
+@@ -1464,10 +1469,15 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
+         buffer_cache.runtime.PostCopyBarrier();
+         buffer_cache.any_buffer_uploaded = false;
+     }
++    bool mesh_reads_target{};
+     {
+         Profile::Scope scope{Profile::Zone::RenderTargets};
+         texture_cache.UpdateRenderTargets(false);
+         const std::span<const VideoCommon::ImageViewInOut> view_span{views.data(), views.size()};
++        // Only a draw that could join an open slot asks (the slot exists only where hoisting was
++        // on, so a live EDEN_NX2_MESH_HOIST change can't skip this for a hoisted dispatch).
++        mesh_reads_target = mesh_emulation && scheduler.HasHoistSlot() &&
++                            texture_cache.SamplesRenderTarget(view_span);
+         texture_cache.CheckFeedbackLoop(view_span);
+         CheckColorFeedbackLoop(view_span, Spec::enabled_stages, fragment_entry);
+         if (scheduler.HasFragmentBarrier() &&
+@@ -1487,7 +1497,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
+         }
+     }
+     Profile::Scope scope{Profile::Zone::ConfigureDraw};
+-    return ConfigureDraw(rescaling, render_area, deferred);
++    return ConfigureDraw(rescaling, render_area, deferred, mesh_reads_target);
+ }
+ 
+ bool GraphicsPipeline::DeltaImagesChange() const noexcept {
+@@ -1650,10 +1660,15 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
+         buffer_cache.runtime.PostCopyBarrier();
+         buffer_cache.any_buffer_uploaded = false;
+     }
++    bool mesh_reads_target{};
+     {
+         Profile::Scope scope{Profile::Zone::RenderTargets};
+         texture_cache.UpdateRenderTargets(false);
+         const std::span<const VideoCommon::ImageViewInOut> view_span{delta_views};
++        // Only a draw that could join an open slot asks (the slot exists only where hoisting was
++        // on, so a live EDEN_NX2_MESH_HOIST change can't skip this for a hoisted dispatch).
++        mesh_reads_target = mesh_emulation && scheduler.HasHoistSlot() &&
++                            texture_cache.SamplesRenderTarget(view_span);
+         texture_cache.CheckFeedbackLoop(view_span);
+         CheckColorFeedbackLoop(view_span, configured_stages, fragment_entry);
+         if (scheduler.HasFragmentBarrier() &&
+@@ -1673,7 +1688,7 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
+         }
+     }
+     Profile::Scope scope{Profile::Zone::ConfigureDraw};
+-    return ConfigureDraw(rescaling, render_area, deferred);
++    return ConfigureDraw(rescaling, render_area, deferred, mesh_reads_target);
+ }
+ 
+ void GraphicsPipeline::KeepImageDescriptors(size_t stage, size_t first_entry) {
+@@ -1741,7 +1756,8 @@ void GraphicsPipeline::CheckColorFeedbackLoop(std::span<const VideoCommon::Image
+ /// match the pipeline or no descriptor memory can be reserved.
+ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
+                                      const RenderAreaPushConstant& render_area,
+-                                     std::optional<PreparedBinding>* deferred) {
++                                     std::optional<PreparedBinding>* deferred,
++                                     bool mesh_reads_target) {
+     if (guest_descriptor_queue.HasRejectedTexelBuffer()) {
+         return false;
+     }
+@@ -1782,22 +1798,26 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
+         }
+     }
+ 
++    // The draws the emulation's dispatch commits (a descriptor set and arguments per chunk), for
++    // the draw command it feeds. Where dispatches are hoisted, a later one of this pipeline can
++    // run before an earlier draw reads them, so each pair has a cell of its own; elsewhere the
++    // pipeline's member does.
++    std::shared_ptr<MeshEmulationDraws> draws_cell;
+     if (mesh_emulation) {
+         // The mesh program runs as a compute dispatch outside the render pass and writes the
+-        // triangles the draw then reads; both use the descriptor set committed here.
+-        scheduler.RequestOutsideRenderPassOperationContext();
+-        if (!IsBuilt()) {
+-            scheduler.Record([this](vk::CommandBuffer) {
+-                const VideoCommon::Nx2Profile::Scope scope{
+-                    VideoCommon::Nx2Profile::Zone::PipelineWait};
+-                build->Wait(!worker_only_build);
+-            });
+-        }
+-        scheduler.Record([this, descriptor_data, chunks = std::move(mesh_chunks),
+-                          rescaling_data = rescaling.Data(), is_rescaling = texture_cache.IsRescaling(),
+-                          uses_render_area = render_area.uses_render_area,
+-                          render_area_data = render_area.words](vk::CommandBuffer cmdbuf) {
+-            mesh_draws.clear();
++        // triangles the draw then reads; both use the descriptor sets committed here.
++        // Read once: the cell and the hoist below must agree (EDEN_NX2_MESH_HOIST is live).
++        const bool hoist_on{HoistsMeshDispatches()};
++        if (hoist_on) {
++            draws_cell = std::make_shared<MeshEmulationDraws>();
++        }
++        auto dispatch = [this, draws_cell, descriptor_data, chunks = std::move(mesh_chunks),
++                         rescaling_data = rescaling.Data(),
++                         is_rescaling = texture_cache.IsRescaling(),
++                         uses_render_area = render_area.uses_render_area,
++                         render_area_data = render_area.words](vk::CommandBuffer cmdbuf) {
++            MeshEmulationDraws& draws{draws_cell ? *draws_cell : mesh_draws};
++            draws.clear();
+             const bool has_task{mesh_emulation->has_task};
+             if (!pipeline || !mesh_compute_pipeline || build->Failed() || chunks.empty() ||
+                 (has_task && (!task_compute_pipeline || !distribution_pipeline))) {
+@@ -1862,7 +1882,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
+                 bind_program_state(set, chunk.first_group);
+                 cmdbuf.Dispatch(chunk.groups, 1, 1);
+                 if (!has_task || chunk.first_group == 0) {
+-                    mesh_draws.push_back({
++                    draws.push_back({
+                         .descriptor_set = set,
+                         .args = chunk.task_buffers[2],
+                         .vertices = chunk.groups * MeshEmulationVerticesPerGroup(),
+@@ -1933,7 +1953,42 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
+                            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+-        });
++        };
++        // Ending the render pass for every dispatch reopens it for every draw, which a tile
++        // based GPU pays for with a load and a store of the targets. While the pass the previous
++        // emulated mesh draw began is still the active one and this draw continues it, nothing
++        // but draws of that pass was recorded since, and the dispatch reads none of what they
++        // render, so it runs at the slot left before that pass and the pass stays open
++        // (Scheduler::OpenHoistSlot). A program that writes buffers or images stays in its
++        // place: an earlier draw of the pass could read them.
++        const bool hoists{hoist_on && !writes_storage};
++        const bool can_hoist{hoists && IsBuilt() && !mesh_reads_target &&
++                             scheduler.CanHoist(texture_cache.GetFramebuffer())};
++        if (hoist_on) {
++            using VideoCommon::Nx2MeshHoist::Outcome;
++            VideoCommon::Nx2MeshHoist::Note(can_hoist           ? Outcome::Hoisted
++                                            : writes_storage    ? Outcome::WritesStorage
++                                            : !IsBuilt()        ? Outcome::NotBuilt
++                                            : mesh_reads_target ? Outcome::ReadsTarget
++                                                                : Outcome::NoSlot);
++        }
++        if (can_hoist) {
++            scheduler.Hoist(std::move(dispatch));
++        } else {
++            scheduler.RequestOutsideRenderPassOperationContext();
++            if (!IsBuilt()) {
++                scheduler.Record([this](vk::CommandBuffer) {
++                    const VideoCommon::Nx2Profile::Scope scope{
++                        VideoCommon::Nx2Profile::Zone::PipelineWait};
++                    build->Wait(!worker_only_build);
++                });
++            }
++            scheduler.Record(std::move(dispatch));
++            if (hoists) {
++                scheduler.OpenHoistSlot();
++            }
++        }
++        pending_mesh_draws = std::move(draws_cell);
+     }
+     const u64 render_pass = deferred != nullptr ? scheduler.RenderPassSerial() : 0;
+     scheduler.RequestRenderpass(texture_cache.GetFramebuffer());
+@@ -1967,11 +2022,13 @@ void GraphicsPipeline::RecordPreparedBinding(const PreparedBinding& binding) {
+ }
+ 
+ void GraphicsPipeline::RecordMeshEmulationDraw() {
+-    scheduler.Record([this](vk::CommandBuffer cmdbuf) {
++    // The cell of the dispatch ConfigureDraw recorded for this draw, if dispatches are hoisted.
++    scheduler.Record([this, draws_cell = std::move(pending_mesh_draws)](vk::CommandBuffer cmdbuf) {
+         if (scheduler.GraphicsPipelineMissing()) {
+             return;
+         }
+-        for (const auto& draw : mesh_draws) {
++        const MeshEmulationDraws& draws{draws_cell ? *draws_cell : mesh_draws};
++        for (const auto& draw : draws) {
+             cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0,
+                                       draw.descriptor_set, nullptr);
+             if (draw.args.buffer) {
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+index bd4a000c8d..03afc403e3 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -29,6 +29,7 @@
+ #include "video_core/renderer_vulkan/pipeline_build.h"
+ #include "video_core/renderer_vulkan/pipeline_helper.h"
+ #include "video_core/renderer_vulkan/vk_buffer_cache.h"
++#include "video_core/nx2_mesh_hoist.h"
+ #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
+ #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
+ #include "video_core/renderer_vulkan/vk_texture_cache.h"
+@@ -467,9 +468,22 @@ private:
+     void CheckColorFeedbackLoop(std::span<const VideoCommon::ImageViewInOut> views,
+                                 const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry);
+ 
++    /// `mesh_reads_target`: the draw samples one of its own render targets, so its emulated mesh
++    /// dispatch must stay in its place (only asked where HoistsMeshDispatches).
+     bool ConfigureDraw(const RescalingPushConstant& rescaling,
+                        const RenderAreaPushConstant& render_area,
+-                       std::optional<PreparedBinding>* deferred);
++                       std::optional<PreparedBinding>* deferred, bool mesh_reads_target);
++
++    /// Whether this pipeline's emulated mesh dispatches may run before the render pass they feed
++    /// (Scheduler::OpenHoistSlot). On MoltenVK, whose GPUs are tile based and pay for every
++    /// reopened pass (Apple M6: 35.2 to 36.0 fps in Ocarina of Time); a desktop GPU reopens a pass
++    /// for free and gains nothing (RADV), so the dispatches stay in place there.
++    /// EDEN_NX2_MESH_HOIST=1 turns it on for other drivers too (Turnip on the Adreno 830, also tile
++    /// based), =0 off everywhere (live, video_core/nx2_mesh_hoist.h).
++    [[nodiscard]] bool HoistsMeshDispatches() const noexcept {
++        return mesh_emulation.has_value() &&
++               VideoCommon::Nx2MeshHoist::Enabled(device.IsMoltenVK());
++    }
+ 
+     void RecordBinding(const PreparedBinding& binding, const DescriptorUpdateEntry* descriptor_data);
+ 
+@@ -587,7 +601,13 @@ private:
+         u32 vertices;
+         u32 primitive_base;
+     };
+-    boost::container::small_vector<MeshEmulationDraw, 1> mesh_draws;
++    using MeshEmulationDraws = boost::container::small_vector<MeshEmulationDraw, 1>;
++    /// The draws a dispatch commits for its draw command where dispatches are not hoisted
++    /// (ConfigureDraw).
++    MeshEmulationDraws mesh_draws;
++    /// Where they are hoisted, the cell ConfigureDraw made for this draw's dispatch, which
++    /// RecordMeshEmulationDraw takes (recording thread only).
++    std::shared_ptr<MeshEmulationDraws> pending_mesh_draws;
+     vk::Pipeline task_compute_pipeline;
+     vk::ShaderModule distribution_module;
+     vk::DescriptorSetLayout distribution_set_layout;
+diff --git a/src/video_core/renderer_vulkan/vk_query_cache.cpp b/src/video_core/renderer_vulkan/vk_query_cache.cpp
+index 947eff41a0..8eb3fe3d23 100644
+--- a/src/video_core/renderer_vulkan/vk_query_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_query_cache.cpp
+@@ -1063,6 +1063,8 @@ private:
+             return;
+         }
+         has_flushed_end_pending = true;
++        // The capture writes buffers a command hoisted before this pass could read.
++        scheduler.CloseHoistSlot();
+         // Refresh buffers state before beginning transform feedback so counters are up-to-date
+         UpdateBuffers();
+         if (!has_started || buffers_count == 0) {
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+index 31a901308a..785342642d 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -410,8 +410,57 @@ std::optional<double> Scheduler::GpuBusyMs() const {
+     return gpu_busy->ms;
+ }
+ 
++void Scheduler::OpenHoistSlot() {
++    JoinRecorders();
++    hoist_slot.reset();
++    hoist_awaits_pass = false;
++    if (state.renderpass) {
++        return;
++    }
++    auto slot = std::make_shared<std::vector<HoistedCommand>>();
++    Record([slot](vk::CommandBuffer cmdbuf) {
++        for (const HoistedCommand& command : *slot) {
++            command(cmdbuf);
++        }
++    });
++    // Assigned after Record: a full chunk makes Record dispatch, which drops the previous slot.
++    hoist_slot = std::move(slot);
++    hoist_record_serial = record_serial;
++    hoist_awaits_pass = true;
++}
++
++bool Scheduler::ContinuesActivePass(const Framebuffer* framebuffer) const {
++    // A draw continues the active pass whenever the same framebuffer and area are bound. The
++    // render-pass *variant* (a deferred clear's loadOp=CLEAR form) is only meaningful at begin -
++    // loadOps are applied once, and the base/variant passes are render-pass-compatible (only
++    // loadOp/storeOp differ). Comparing the exact handle here made every draw after a deferred
++    // clear restart the pass and re-LOAD what was just CLEARed (~118 MB of attachment traffic per
++    // world-target turn). The framebuffer handle already fixes the attachment structure and key,
++    // so it is the correct identity to compare.
++    const VkExtent2D render_area = framebuffer->RenderArea();
++    return state.renderpass && framebuffer->Handle() == state.framebuffer &&
++           render_area.width == state.render_area.width &&
++           render_area.height == state.render_area.height;
++}
++
++bool Scheduler::CanHoist(const Framebuffer* framebuffer) const {
++    JoinRecorders();
++    return hoist_slot && !hoist_awaits_pass && render_pass_serial == hoist_pass_serial &&
++           deferred_clear.framebuffer != framebuffer && ContinuesActivePass(framebuffer);
++}
++
++void Scheduler::Hoist(HoistedCommand&& command) {
++    if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
++        VideoCommon::GpuSplit::CheckOwner("Scheduler::Hoist");
++    }
++    ASSERT(hoist_slot != nullptr);
++    hoist_slot->push_back(std::move(command));
++}
++
+ void Scheduler::DispatchWork() {
+     JoinRecorders();
++    // The worker runs the slot's commands from here on.
++    hoist_slot.reset();
+     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
+         VideoCommon::GpuSplit::CheckOwner("Scheduler::DispatchWork");
+     }
+@@ -471,6 +520,15 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
+     const VkFramebuffer framebuffer_handle = framebuffer->Handle();
+     const VkExtent2D render_area = framebuffer->RenderArea();
+     ++render_pass_serial;
++    if (hoist_awaits_pass) {
++        hoist_awaits_pass = false;
++        if (record_serial == hoist_record_serial && !uploads_pending) {
++            hoist_pass_serial = render_pass_serial;
++        } else {
++            // Something else was recorded, or an upload batched, between the slot and this pass.
++            hoist_slot.reset();
++        }
++    }
+     state.renderpass = renderpass;
+     state.framebuffer = framebuffer_handle;
+     state.render_area = render_area;
+@@ -598,18 +656,7 @@ void Scheduler::RequestRenderpass(const Framebuffer* framebuffer, std::source_lo
+         return;
+     }
+     const VkRenderPass renderpass = framebuffer->RenderPass();
+-    const VkFramebuffer framebuffer_handle = framebuffer->Handle();
+-    const VkExtent2D render_area = framebuffer->RenderArea();
+-    // A draw continues the active pass whenever the same framebuffer and area are bound. The
+-    // render-pass *variant* (a deferred clear's loadOp=CLEAR form) is only meaningful at begin -
+-    // loadOps are applied once, and the base/variant passes are render-pass-compatible (only
+-    // loadOp/storeOp differ). Comparing the exact handle here made every draw after a deferred
+-    // clear restart the pass and re-LOAD what was just CLEARed (~118 MB of attachment traffic per
+-    // world-target turn). The framebuffer handle already fixes the attachment structure and key,
+-    // so it is the correct identity to compare.
+-    if (state.renderpass && framebuffer_handle == state.framebuffer &&
+-        render_area.width == state.render_area.width &&
+-        render_area.height == state.render_area.height) {
++    if (ContinuesActivePass(framebuffer)) {
+         return;
+     }
+     if (state.renderpass) {
+@@ -1397,6 +1444,7 @@ void Scheduler::EndRenderPass()
+         if (!state.renderpass) {
+             return;
+         }
++        hoist_slot.reset();
+         ++recording_epoch;
+         fragment_barrier.Reset();
+         render_pass_has_stores = false;
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.h b/src/video_core/renderer_vulkan/vk_scheduler.h
+index c8d7c03f90..85c50aed98 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.h
++++ b/src/video_core/renderer_vulkan/vk_scheduler.h
+@@ -180,6 +180,39 @@ public:
+     void NoteRenderPassStores() {
+         JoinRecorders();
+         render_pass_has_stores = true;
++        // A draw that writes buffers or images: a command hoisted over it could read them too
++        // early.
++        hoist_slot.reset();
++    }
++
++    /// A command Hoist places at an earlier point of the command buffer.
++    using HoistedCommand = std::function<void(vk::CommandBuffer)>;
++
++    /// Call outside a render pass, right before requesting one: leaves a slot at this point of the
++    /// command buffer. While the pass that begins next stays the active one, Hoist runs commands
++    /// at the slot, before that pass, so they need not end it.
++    void OpenHoistSlot();
++
++    /// Drops the slot: what is recorded next may write what a hoisted command would read.
++    void CloseHoistSlot() {
++        JoinRecorders();
++        hoist_slot.reset();
++    }
++
++    /// Whether a command can run at the slot instead of here: the pass that began after the slot
++    /// is still the active one, a draw to `framebuffer` continues it, and nothing that drops the
++    /// slot happened (the pass ended, a draw in it writes buffers or images or captures transform
++    /// feedback, or the slot's commands went to the worker thread). The caller answers for the
++    /// command not reading what that pass renders.
++    [[nodiscard]] bool CanHoist(const Framebuffer* framebuffer) const;
++
++    /// Runs `command` at the slot. Only right after CanHoist returned true.
++    void Hoist(HoistedCommand&& command);
++
++    /// Whether a slot is open at all (cheap; CanHoist decides for a given draw).
++    [[nodiscard]] bool HasHoistSlot() const {
++        JoinRecorders();
++        return hoist_slot != nullptr;
+     }
+ 
+     bool RenderPassHasStores() const {
+@@ -405,6 +438,12 @@ private:
+     std::chrono::steady_clock::time_point last_flush{};
+     std::chrono::steady_clock::time_point next_idle_gpu_check{};
+     bool flush_pending{};
++    /// OpenHoistSlot's slot, while Hoist may still add to it (only the recording thread
++    /// touches it: it is dropped before its chunk goes to the worker).
++    std::shared_ptr<std::vector<HoistedCommand>> hoist_slot;
++    u64 hoist_pass_serial{};   ///< render_pass_serial of the pass the slot precedes
++    u64 hoist_record_serial{}; ///< record_serial right after the slot was recorded
++    bool hoist_awaits_pass{};  ///< The pass after the slot has not begun yet
+     u64 record_serial{};    ///< Commands recorded
+     u64 submitted_serial{}; ///< record_serial at the last Flush or Finish
+ 
+@@ -512,6 +551,9 @@ private:
+     };
+ 
+     /// Begins a render pass for the given framebuffer, optionally with clear values.
++    /// Whether a draw to `framebuffer` continues the active render pass instead of beginning one.
++    [[nodiscard]] bool ContinuesActivePass(const Framebuffer* framebuffer) const;
++
+     void BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass renderpass,
+                              const VkClearValue* clear_values, u32 clear_value_count);
+ 

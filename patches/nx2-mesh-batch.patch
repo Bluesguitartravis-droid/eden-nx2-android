@@ -1,0 +1,153 @@
+diff --git a/src/video_core/nx2_mesh_hoist.h b/src/video_core/nx2_mesh_hoist.h
+index f36a0dc5f9..f51b35d4aa 100644
+--- a/src/video_core/nx2_mesh_hoist.h
++++ b/src/video_core/nx2_mesh_hoist.h
+@@ -15,7 +15,8 @@
+ namespace VideoCommon::Nx2MeshHoist {
+ 
+ /// Re-read about once a second. 1 hoists on every driver, 0 never, anything else (unset) leaves
+-/// upstream's choice (MoltenVK only).
++/// the default: upstream's choice (MoltenVK only), and on Android every driver since build 371
++/// (with EDEN_NX2_MESH_BATCH the hoisted dispatches share their barriers).
+ inline s32 Mode() {
+     static std::atomic<s64> checked{-1};
+     static std::atomic<s32> mode{-1};
+@@ -31,9 +32,29 @@ inline s32 Mode() {
+ 
+ inline bool Enabled(bool upstream_default) {
+     const s32 mode = Mode();
++#ifdef __ANDROID__
++    upstream_default = true;
++#endif
+     return mode < 0 ? upstream_default : mode == 1;
+ }
+ 
++/// EDEN_NX2_MESH_BATCH (re-read about once a second; on unless 0): the dispatches hoisted to one
++/// slot skip their own barriers. The in-place dispatch that opened the slot already ordered every
++/// earlier write before them (its leading barrier), each writes its own output, and the slot ends
++/// with one compute -> graphics barrier for all of them. Ocarina at Zora's Fountain records ~765
++/// emulated mesh draws a frame (~2,000 barriers, each draining the GPU), many with 1-4 workgroups.
++inline bool BatchEnabled() {
++    static std::atomic<s64> checked{-1};
++    static std::atomic<bool> enabled{true};
++    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    if (checked.exchange(now, std::memory_order_relaxed) != now) {
++        enabled.store(Nx2LiveSwitch("EDEN_NX2_MESH_BATCH") != "0", std::memory_order_relaxed);
++    }
++    return enabled.load(std::memory_order_relaxed);
++}
++
+ /// Recording thread: one emulated mesh dispatch, hoisted or left in its place (and why).
+ enum class Outcome : u32 { Hoisted, NoSlot, ReadsTarget, WritesStorage, NotBuilt, Count };
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 754aa0902d..d8aaefa327 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -1854,13 +1854,19 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
+                 };
+                 cmdbuf.PipelineBarrier(src_stages, dst_stages, 0, barrier);
+             };
++            // NX2 (EDEN_NX2_MESH_BATCH): in a batched hoist slot the dispatch that opened the
++            // slot already ordered earlier writes before this one, and the slot ends with the
++            // compute -> graphics barrier for all of its dispatches.
++            const bool in_batched_slot{scheduler.RunningBatchedHoistSlot()};
+             // The scheduler orders earlier compute writes only before the next render pass
+             // (COMPUTE -> ALL_GRAPHICS); these dispatches run before it, and the programs read
+             // what the game's compute passes wrote (foliage instance lists, for one).
+-            memory_barrier(VK_ACCESS_MEMORY_WRITE_BIT,
+-                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+-                           vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++            if (!in_batched_slot) {
++                memory_barrier(VK_ACCESS_MEMORY_WRITE_BIT,
++                               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++                               vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
++                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++            }
+             boost::container::small_vector<DescriptorUpdateEntry, 16> entries;
+             if (num_descriptor_entries != 0) {
+                 entries.assign(descriptor_data, descriptor_data + num_descriptor_entries);
+@@ -1949,10 +1955,12 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
+                     cmdbuf.DispatchIndirect(chunk_args.buffer, chunk_args.offset);
+                 }
+             }
+-            memory_barrier(VK_ACCESS_SHADER_WRITE_BIT,
+-                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-                           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
++            if (!in_batched_slot) {
++                memory_barrier(VK_ACCESS_SHADER_WRITE_BIT,
++                               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                               VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
++            }
+         };
+         // Ending the render pass for every dispatch reopens it for every draw, which a tile
+         // based GPU pays for with a load and a store of the targets. While the pass the previous
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+index 785342642d..b6d46a543c 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -27,6 +27,7 @@
+ #include "common/dkb_cpu_trace.h"
+ #include "common/thread.h"
+ #include "video_core/gpu_logging/gpu_logging.h"
++#include "video_core/nx2_mesh_hoist.h"
+ #include "video_core/nx2_profile.h"
+ #include "video_core/renderer_vulkan/upload_batch.h"
+ #include "video_core/renderer_vulkan/vk_command_pool.h"
+@@ -418,10 +419,25 @@ void Scheduler::OpenHoistSlot() {
+         return;
+     }
+     auto slot = std::make_shared<std::vector<HoistedCommand>>();
+-    Record([slot](vk::CommandBuffer cmdbuf) {
++    Record([this, slot](vk::CommandBuffer cmdbuf) {
++        // NX2 (EDEN_NX2_MESH_BATCH): the hoisted dispatches skip their own barriers and share
++        // one compute -> graphics barrier after the last of them.
++        const bool batched = !slot->empty() && VideoCommon::Nx2MeshHoist::BatchEnabled();
++        running_batched_hoist_slot = batched;
+         for (const HoistedCommand& command : *slot) {
+             command(cmdbuf);
+         }
++        running_batched_hoist_slot = false;
++        if (batched) {
++            const VkMemoryBarrier barrier{
++                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++                .pNext = nullptr,
++                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
++                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++            };
++            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                   VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, barrier);
++        }
+     });
+     // Assigned after Record: a full chunk makes Record dispatch, which drops the previous slot.
+     hoist_slot = std::move(slot);
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.h b/src/video_core/renderer_vulkan/vk_scheduler.h
+index 85c50aed98..82b2ab030a 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.h
++++ b/src/video_core/renderer_vulkan/vk_scheduler.h
+@@ -209,6 +209,12 @@ public:
+     /// Runs `command` at the slot. Only right after CanHoist returned true.
+     void Hoist(HoistedCommand&& command);
+ 
++    /// Worker thread, while it runs a slot's commands with EDEN_NX2_MESH_BATCH: the slot orders
++    /// them (see Nx2MeshHoist::BatchEnabled), so they leave out their own barriers.
++    [[nodiscard]] bool RunningBatchedHoistSlot() const noexcept {
++        return running_batched_hoist_slot;
++    }
++
+     /// Whether a slot is open at all (cheap; CanHoist decides for a given draw).
+     [[nodiscard]] bool HasHoistSlot() const {
+         JoinRecorders();
+@@ -444,6 +450,7 @@ private:
+     u64 hoist_pass_serial{};   ///< render_pass_serial of the pass the slot precedes
+     u64 hoist_record_serial{}; ///< record_serial right after the slot was recorded
+     bool hoist_awaits_pass{};  ///< The pass after the slot has not begun yet
++    bool running_batched_hoist_slot{}; ///< Worker thread only (RunningBatchedHoistSlot)
+     u64 record_serial{};    ///< Commands recorded
+     u64 submitted_serial{}; ///< record_serial at the last Flush or Finish
+ 

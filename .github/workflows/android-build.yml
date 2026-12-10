@@ -662,6 +662,143 @@ jobs:
         shell: bash
         run: python3 scripts/apply-nx2-dynarmic-inline-cntpct.py upstream
 
+      - name: GPU split spin with isb (EDEN_NX2_SPLIT_SPIN)
+        shell: bash
+        run: python3 scripts/apply-nx2-split-spin.py upstream
+
+      - name: GPU split threads on their own CPUs (EDEN_NX2_GPU_PIN)
+        shell: bash
+        run: python3 scripts/apply-nx2-gpu-pin.py upstream
+
+      - name: Pin the split's threads again after Android moved them (EDEN_NX2_GPU_PIN)
+        shell: bash
+        run: python3 scripts/apply-nx2-gpu-repin.py upstream
+
+      - name: Acquire drains by cause, trusted semaphore words (EDEN_NX2_ACQUIRE_TRUST)
+        shell: bash
+        run: python3 scripts/apply-nx2-acquire-why.py upstream
+
+      - name: Buffer uploads ahead of render passes after earlier submissions (EDEN_NX2_UPLOAD_AFTER_PRIOR)
+        shell: bash
+        run: python3 scripts/apply-nx2-upload-after-prior.py upstream
+
+      - name: Ocarina FSR says why the scene depth is unsupported
+        shell: bash
+        run: python3 scripts/apply-nx2-oot-depth-why.py upstream
+
+      - name: Payload reports keep fast draws (EDEN_NX2_FAST_DRAW_REPORTS)
+        shell: bash
+        run: python3 scripts/apply-nx2-fast-draw-reports.py upstream
+
+      - name: Fences wait behind queued report writes (EDEN_NX2_DELAY_OP_FENCES)
+        shell: bash
+        run: python3 scripts/apply-nx2-delay-op-fences.py upstream
+
+      - name: Payload releases land behind queued report writes (EDEN_NX2_ORDERED_RELEASES)
+        shell: bash
+        run: python3 scripts/apply-nx2-ordered-releases.py upstream
+
+      - name: Reset the Ocarina upscaler on camera cuts (EDEN_NX2_OCARINA_CUT)
+        shell: bash
+        run: python3 scripts/apply-nx2-ocarina-cut.py upstream
+
+      - name: Draw-written command lists read from a host copy (EDEN_NX2_DRAW_LIST_COPY)
+        shell: bash
+        run: python3 scripts/apply-nx2-draw-list-copy.py upstream
+
+      - name: Draw-marked command list pages read without a flush (EDEN_NX2_DRAW_LIST_TRUST)
+        shell: bash
+        run: python3 scripts/apply-nx2-draw-list-trust.py upstream
+
+      - name: GPU-written indexed draw lists as host indirect draws (EDEN_NX2_LIST_INDIRECT_DRAW)
+        shell: bash
+        run: python3 scripts/apply-nx2-list-indirect-draw.py upstream
+
+      - name: Frame cost before the vblank wait (NX2_FRAME_WORK)
+        shell: bash
+        run: python3 scripts/apply-nx2-frame-work.py upstream
+
+      - name: Present deadlines on the vsync ticks (EDEN_NX2_VSYNC_PACING)
+        shell: bash
+        run: python3 scripts/apply-nx2-vsync-pacing.py upstream
+
+      - name: Presents in a row with what the game asked (EDEN_NX2_PRESENT_BURST)
+        shell: bash
+        run: python3 scripts/apply-nx2-present-burst.py upstream
+
+      - name: Donkey Kong Bananza reads through preflushed pages
+        shell: bash
+        run: python3 scripts/apply-nx2-bananza-preflush.py upstream
+
+      - name: Turnip gets no unbacked sparse images
+        shell: bash
+        run: python3 scripts/apply-nx2-turnip-backed-sparse.py upstream
+
+      - name: Balanced fences without the DMA copy wait (EDEN_NX2_DMA_COPY_FINISH)
+        shell: bash
+        run: python3 scripts/apply-nx2-dma-copy-finish.py upstream
+
+      # Lichii nx2 fixes of Dec 1-5 for the mesh fallback (Eden's own mesh emulation, which
+      # EDEN_NX2_FORCE_MESH_FALLBACK=1 uses) and sparse buffers, cherry-picked onto the tree the
+      # steps above make: #2765 b15e8586, #2777 dfe2324c, #2820 ac4090b1, #2823 f88912be,
+      # #2826 5473dd09, #2829 b56d9767, #2864 e16134c5. Mesh packing (EDEN_NX2_MESH_PACK) is gone:
+      # #2864 dispatches per chunk.
+      - name: Lichii mesh fallback fixes of Dec 1-5 (#2765-#2864)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/upstream-mesh-fallback-dec.patch"
+
+      # Lichii #2492 (1deca939): an emulated mesh draw's compute dispatch runs at a slot before the
+      # render pass it feeds instead of ending that pass (Ocarina: ~56 such draws a frame). Upstream
+      # does it on MoltenVK only (tile based); EDEN_NX2_MESH_HOIST=1 turns it on for Turnip, =0 off
+      # (live, NX2_MESH_HOIST line every 10 s).
+      - name: Emulated mesh dispatches before the pass they feed (Lichii #2492, EDEN_NX2_MESH_HOIST)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/upstream-mesh-hoist.patch"
+
+      - name: Guest cores poll 100 us before sleeping on Android too (EDEN_NX2_IDLE_SPIN_US)
+        shell: bash
+        run: python3 scripts/apply-nx2-idle-poll-android.py upstream
+
+      - name: Name arm64 JIT blocks for the sampler (EDEN_NX2_JIT_SYMBOLS=1)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-arm64-jit-profile.patch"
+
+      - name: arm64 JIT keeps guest FP flags in FPSR for a whole run, plain halt checks (EDEN_NX2_JIT_LAZY_FPSR, EDEN_NX2_JIT_PLAIN_HALT)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-arm64-jit-fpsr.patch"
+
+      - name: Hoisted mesh dispatches share their barriers; hoist on by default on Android (EDEN_NX2_MESH_BATCH, EDEN_NX2_MESH_HOIST)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-mesh-batch.patch"
+
+      - name: Shaders without SignedZeroInfNanPreserve, contraction in fragment and compute (EDEN_NX2_FP_PRESERVE, EDEN_NX2_FS_CONTRACT)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-float-relax.patch"
+
+      - name: FSR keeps its history across the game's resolution steps, padded scene jitter (EDEN_NX2_FSR_DYNAMIC, EDEN_NX2_OOT_PADDED_SCENE)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-fsr-dynamic-res.patch"
+
+      - name: Measuring switch, host occlusion queries off (EDEN_NX2_ZPASS_SKIP, off by default)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-zpass-skip.patch"
+
+      - name: Occlusion counts measured on one frame in N, the others reuse them (EDEN_NX2_ZPASS_REUSE, live)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-zpass-reuse.patch"
+
+      - name: Tiler drivers keep no occlusion syncs pending, so waits for idle leave the render pass alone (EDEN_NX2_TILER_WFI)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-tiler-wfi.patch"
+
+      - name: Hoist slot at every render pass for the first mesh draw (EDEN_NX2_MESH_HOIST_PASS, off by default), copy callers in the pass-end profile
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-hoist-pass.patch"
+
+      - name: Measuring switch, waits for idle drop payload-only GPU syncs (EDEN_NX2_PAYLOAD_GPU_SYNC=0, off by default)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-payload-sync.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

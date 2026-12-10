@@ -1,0 +1,291 @@
+diff --git a/src/common/jit_symbols.cpp b/src/common/jit_symbols.cpp
+index e7d2410b45..a766b9ad1a 100644
+--- a/src/common/jit_symbols.cpp
++++ b/src/common/jit_symbols.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <map>
+@@ -64,4 +65,33 @@ std::optional<std::string> Lookup(const void* address) {
+     return it->second.name;
+ }
+ 
++std::optional<Block> LookupBlock(const void* address) {
++    if (!Enabled()) {
++        return std::nullopt;
++    }
++    const auto value = reinterpret_cast<std::uintptr_t>(address);
++    std::scoped_lock lock{mutex};
++    auto it = ranges.upper_bound(value);
++    if (it == ranges.begin()) {
++        return std::nullopt;
++    }
++    --it;
++    if (value >= it->second.end) {
++        return std::nullopt;
++    }
++    return Block{it->first, it->second.end, it->second.name};
++}
++
++namespace {
++std::atomic<std::uintptr_t> guest_code_base{0};
++} // Anonymous namespace
++
++void SetGuestCodeBase(std::uintptr_t base) {
++    guest_code_base.store(base, std::memory_order_relaxed);
++}
++
++std::uintptr_t GuestCodeBase() {
++    return guest_code_base.load(std::memory_order_relaxed);
++}
++
+ } // namespace Common::JitSymbols
+diff --git a/src/common/jit_symbols.h b/src/common/jit_symbols.h
+index ef0368d6aa..505ca0b71b 100644
+--- a/src/common/jit_symbols.h
++++ b/src/common/jit_symbols.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+@@ -24,4 +25,17 @@ void Clear(const void* begin, const void* end);
+ /// The name of the block holding the host address, if one is registered.
+ std::optional<std::string> Lookup(const void* address);
+ 
++/// The registered range holding the host address, with its name (NX2 JIT profile).
++struct Block {
++    std::uintptr_t start;
++    std::uintptr_t end;
++    std::string name;
++};
++std::optional<Block> LookupBlock(const void* address);
++
++/// Host address of guest address 0 (the fastmem arena), so the sampler can read the guest code
++/// of the hottest blocks (arm64 Dynarmic names its blocks "<guest pc> <guest bytes>").
++void SetGuestCodeBase(std::uintptr_t base);
++std::uintptr_t GuestCodeBase();
++
+ } // namespace Common::JitSymbols
+diff --git a/src/common/nx2_sampler.cpp b/src/common/nx2_sampler.cpp
+index 20884a95b4..1cfd2f62e2 100644
+--- a/src/common/nx2_sampler.cpp
++++ b/src/common/nx2_sampler.cpp
+@@ -521,6 +521,7 @@ void StartFromEnvironment() {
+ #include <ucontext.h>
+ #include <unistd.h>
+ 
++#include "common/jit_symbols.h"
+ #include "common/logging.h"
+ #include "video_core/nx2_live_switch.h"
+ 
+@@ -642,6 +643,102 @@ std::vector<std::string> SplitNames(const char* names) {
+     return out;
+ }
+ 
++// Copies size bytes at address of this process; false if any of it is unmapped.
++bool ReadSelf(std::uint64_t address, void* out, std::size_t size) {
++    struct iovec local{out, size};
++    struct iovec remote{reinterpret_cast<void*>(address), size};
++    return syscall(SYS_process_vm_readv, g_pid, &local, 1, &remote, 1, 0) ==
++           static_cast<long>(size);
++}
++
++void WriteHex(std::FILE* file, const std::vector<std::uint8_t>& bytes) {
++    for (const std::uint8_t byte : bytes) {
++        std::fprintf(file, "%02x", byte);
++    }
++}
++
++// NX2 JIT profile (EDEN_NX2_JIT_SYMBOLS=1): which JIT blocks the samples landed in.
++//   J total=<jit samples> attributed=<named> blocks=<n> guest_base=<hex>
++//   B <samples> <host start> <host bytes> <guest pc> <guest bytes> t<thread>:<samples>...
++// and for the hottest blocks:
++//   P <host start> <offset>:<samples>...   (where in the block)
++//   X <host start> <host code, hex>
++//   G <host start> <guest code, hex>       (read through the fastmem arena)
++void WriteJitBlocks(std::FILE* file, std::vector<std::pair<std::uint64_t, int>>& jit_samples) {
++    struct Agg {
++        std::uint64_t start;
++        std::uint64_t end;
++        std::string name;
++        std::uint32_t count{};
++        std::map<int, std::uint32_t> threads;
++        std::map<std::uint32_t, std::uint32_t> offsets;
++    };
++    std::sort(jit_samples.begin(), jit_samples.end());
++    std::vector<Agg> blocks;
++    std::uint32_t attributed = 0;
++    std::uint64_t last_miss = ~std::uint64_t{0};
++    for (const auto& [pc, thread] : jit_samples) {
++        if (blocks.empty() || pc < blocks.back().start || pc >= blocks.back().end) {
++            if (pc == last_miss) {
++                continue;
++            }
++            const auto block = Common::JitSymbols::LookupBlock(reinterpret_cast<const void*>(pc));
++            if (!block) {
++                last_miss = pc;
++                continue;
++            }
++            blocks.push_back(Agg{block->start, block->end, block->name});
++        }
++        Agg& agg = blocks.back();
++        ++agg.count;
++        ++agg.threads[thread];
++        ++agg.offsets[static_cast<std::uint32_t>(pc - agg.start)];
++        ++attributed;
++    }
++    std::sort(blocks.begin(), blocks.end(),
++              [](const Agg& a, const Agg& b) { return a.count > b.count; });
++    const std::uintptr_t guest_base = Common::JitSymbols::GuestCodeBase();
++    std::fprintf(file, "J total=%zu attributed=%u blocks=%zu guest_base=%llx\n", jit_samples.size(),
++                 attributed, blocks.size(), static_cast<unsigned long long>(guest_base));
++    const std::size_t listed = std::min<std::size_t>(blocks.size(), 400);
++    for (std::size_t i = 0; i < listed; ++i) {
++        const Agg& agg = blocks[i];
++        std::fprintf(file, "B %u %llx %llx %s", agg.count, static_cast<unsigned long long>(agg.start),
++                     static_cast<unsigned long long>(agg.end - agg.start), agg.name.c_str());
++        for (const auto& [thread, count] : agg.threads) {
++            std::fprintf(file, " t%d:%u", thread, count);
++        }
++        std::fputc('\n', file);
++    }
++    const std::size_t detailed = std::min<std::size_t>(blocks.size(), 60);
++    for (std::size_t i = 0; i < detailed; ++i) {
++        const Agg& agg = blocks[i];
++        std::fprintf(file, "P %llx", static_cast<unsigned long long>(agg.start));
++        for (const auto& [offset, count] : agg.offsets) {
++            std::fprintf(file, " %x:%u", offset, count);
++        }
++        std::fputc('\n', file);
++        std::vector<std::uint8_t> host(std::min<std::uint64_t>(agg.end - agg.start, 8192));
++        if (ReadSelf(agg.start, host.data(), host.size())) {
++            std::fprintf(file, "X %llx ", static_cast<unsigned long long>(agg.start));
++            WriteHex(file, host);
++            std::fputc('\n', file);
++        }
++        unsigned long long guest_pc = 0;
++        unsigned long long guest_size = 0;
++        if (guest_base != 0 &&
++            std::sscanf(agg.name.c_str(), "%llx %llx", &guest_pc, &guest_size) == 2 &&
++            guest_size > 0) {
++            std::vector<std::uint8_t> guest(std::min<unsigned long long>(guest_size, 4096));
++            if (ReadSelf(guest_base + guest_pc, guest.data(), guest.size())) {
++                std::fprintf(file, "G %llx ", static_cast<unsigned long long>(agg.start));
++                WriteHex(file, guest);
++                std::fputc('\n', file);
++            }
++        }
++    }
++}
++
+ std::string SampleThreads(const std::vector<std::string>& patterns, double seconds, int hz,
+                           const std::string& out) {
+     static std::mutex run_mutex;
+@@ -794,6 +891,9 @@ std::string SampleThreads(const std::vector<std::string>& patterns, double secon
+         }
+     };
+     std::map<Key, std::uint32_t> counts;
++    // NX2 JIT profile: samples in anonymous executable memory (JIT code), as (pc, thread).
++    std::vector<std::pair<std::uint64_t, int>> jit_samples;
++    const bool name_jit = Common::JitSymbols::Enabled();
+     for (std::uint32_t i = 0; i < taken; ++i) {
+         const RawSample& sample = buffer[i];
+         const auto found = thread_index.find(static_cast<pid_t>(sample.tid));
+@@ -801,6 +901,12 @@ std::string SampleThreads(const std::vector<std::string>& patterns, double secon
+             continue;
+         }
+         ++thread_samples[found->second];
++        if (name_jit) {
++            const Location pc_location = locate(sample.frames[0]);
++            if (pc_location.first >= 0 && module_names[pc_location.first] == "[anon exec]") {
++                jit_samples.emplace_back(sample.frames[0], found->second);
++            }
++        }
+         std::vector<Location> chain;
+         for (std::uint32_t frame = 1; frame < sample.depth; ++frame) {
+             chain.push_back(locate(sample.frames[frame]));
+@@ -840,6 +946,9 @@ std::string SampleThreads(const std::vector<std::string>& patterns, double secon
+                      static_cast<unsigned long long>(key.pc.second), key.lr.first,
+                      static_cast<unsigned long long>(key.lr.second), count);
+     }
++    if (name_jit) {
++        WriteJitBlocks(file, jit_samples);
++    }
+     std::fclose(file);
+     g_buffer = nullptr;
+     g_capacity = 0;
+diff --git a/src/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp
+index ae100ff25a..744b28f359 100644
+--- a/src/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp
++++ b/src/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <cstddef>
+ #include "dynarmic/backend/arm64/a64_address_space.h"
++#include "common/jit_symbols.h"
+ 
+ #include <bit>
+ #include <cstdio>
+@@ -367,6 +368,15 @@ A64AddressSpace::A64AddressSpace(const A64::UserConfig& conf)
+         : AddressSpace(conf.code_cache_size, conf.fastmem_pointer)
+         , conf(conf) {
+     EmitPrelude();
++    // NX2 JIT profile (EDEN_NX2_JIT_SYMBOLS=1, patches/nx2-arm64-jit-profile.patch): the
++    // Android sampler names the blocks its samples land in.
++    if (::Common::JitSymbols::Enabled()) {
++        const auto* const begin = reinterpret_cast<const u8*>(mem.ptr());
++        ::Common::JitSymbols::Register(begin, begin + prelude_info.end_of_prelude, "prelude");
++        if (conf.fastmem_pointer) {
++            ::Common::JitSymbols::SetGuestCodeBase(*conf.fastmem_pointer);
++        }
++    }
+ }
+ 
+ void A64AddressSpace::GenerateIR(IR::Block& ir_block, IR::LocationDescriptor descriptor) const {
+@@ -681,6 +691,15 @@ void A64AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const Emitte
+                      block_info.size, static_cast<unsigned long long>(descriptor.PC()),
+                      static_cast<unsigned long long>(end_location.PC()));
+     }
++    if (::Common::JitSymbols::Enabled()) {
++        // "<guest pc> <guest bytes>" in hex: short enough for the string's inline buffer.
++        char name[32];
++        std::snprintf(name, sizeof(name), "%llx %llx",
++                      static_cast<unsigned long long>(descriptor.PC()),
++                      static_cast<unsigned long long>(end_location.PC() - descriptor.PC()));
++        const auto* const entry = reinterpret_cast<const u8*>(block_info.entry_point);
++        ::Common::JitSymbols::Register(entry, entry + block_info.size, name);
++    }
+     const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
+     block_ranges.AddRange(range, descriptor);
+ }
+diff --git a/src/dynarmic/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
+index b658087e1f..b12a9a90ff 100644
+--- a/src/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
+@@ -15,6 +15,7 @@
+ #include <mutex>
+ 
+ #include "dynarmic/backend/arm64/a64_address_space.h"
++#include "common/jit_symbols.h"
+ #include "dynarmic/backend/arm64/a64_jitstate.h"
+ #include "dynarmic/backend/arm64/abi.h"
+ #include "dynarmic/backend/arm64/devirtualize.h"
+@@ -144,6 +145,10 @@ void AddressSpace::InvalidateBasicBlocks(const ::Common::unordered_set<IR::Locat
+ }
+ 
+ void AddressSpace::ClearCache() {
++    if (::Common::JitSymbols::Enabled()) {
++        const auto* const begin = reinterpret_cast<const u8*>(mem.ptr());
++        ::Common::JitSymbols::Clear(begin + prelude_info.end_of_prelude, begin + code_cache_size);
++    }
+     ++compile_stats.cache_clears;
+     ++cache_generation;
+     block_entries.clear();

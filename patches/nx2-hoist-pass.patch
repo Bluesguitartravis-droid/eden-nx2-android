@@ -1,0 +1,141 @@
+diff --git a/src/video_core/nx2_mesh_hoist.h b/src/video_core/nx2_mesh_hoist.h
+index f51b35d4aa..9aef2f03c8 100644
+--- a/src/video_core/nx2_mesh_hoist.h
++++ b/src/video_core/nx2_mesh_hoist.h
+@@ -55,6 +55,21 @@ inline bool BatchEnabled() {
+     return enabled.load(std::memory_order_relaxed);
+ }
+ 
++/// EDEN_NX2_MESH_HOIST_PASS (re-read about once a second; off unless 1): every render pass
++/// begins with a hoist slot, so the first emulated mesh draw of a pass is hoisted too instead of
++/// ending it. Such a slot starts with its own barrier, as the in-place dispatch's leading one.
++inline bool PassSlots() {
++    static std::atomic<s64> checked{-1};
++    static std::atomic<bool> enabled{false};
++    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    if (checked.exchange(now, std::memory_order_relaxed) != now) {
++        enabled.store(Nx2LiveSwitch("EDEN_NX2_MESH_HOIST_PASS") == "1", std::memory_order_relaxed);
++    }
++    return enabled.load(std::memory_order_relaxed);
++}
++
+ /// Recording thread: one emulated mesh dispatch, hoisted or left in its place (and why).
+ enum class Outcome : u32 { Hoisted, NoSlot, ReadsTarget, WritesStorage, NotBuilt, Count };
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_buffer_cache.cpp b/src/video_core/renderer_vulkan/vk_buffer_cache.cpp
+index 882759d1c3..eefd694638 100644
+--- a/src/video_core/renderer_vulkan/vk_buffer_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_buffer_cache.cpp
+@@ -750,7 +750,7 @@ bool BufferCacheRuntime::CanReorderUpload(const Buffer& buffer,
+ 
+ void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
+                                     std::span<const VideoCommon::BufferCopy> copies, bool barrier,
+-                                    bool can_reorder_upload) {
++                                    bool can_reorder_upload, std::source_location location) {
+     if (dst_buffer == VK_NULL_HANDLE || src_buffer == VK_NULL_HANDLE) {
+         return;
+     }
+@@ -767,7 +767,7 @@ void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
+                    false);
+         return;
+     }
+-    arena.OutsideRenderPass();
++    arena.OutsideRenderPass(location);
+     // Only in-order stream uploads share barriers. Dedicated staging buffers retain their normal
+     // recording path and tick-based reuse.
+     const bool batched = barrier && stream && !vk_copies.empty();
+diff --git a/src/video_core/renderer_vulkan/vk_buffer_cache.h b/src/video_core/renderer_vulkan/vk_buffer_cache.h
+index 356c2606ef..761bb481e8 100644
+--- a/src/video_core/renderer_vulkan/vk_buffer_cache.h
++++ b/src/video_core/renderer_vulkan/vk_buffer_cache.h
+@@ -219,9 +219,11 @@ public:
+ 
+     void PreCopyBarrier();
+ 
++    /// location: the caller, for the profile's render pass ends (NX2).
+     void CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
+                     std::span<const VideoCommon::BufferCopy> copies, bool barrier,
+-                    bool can_reorder_upload = false);
++                    bool can_reorder_upload = false,
++                    std::source_location location = std::source_location::current());
+ 
+     void PostCopyBarrier();
+ 
+@@ -229,10 +231,11 @@ public:
+ 
+     void CopyBuffer(Buffer& dst_buffer, VkBuffer src_buffer,
+                     std::span<const VideoCommon::BufferCopy> copies, bool barrier,
+-                    bool can_reorder_upload = false) {
++                    bool can_reorder_upload = false,
++                    std::source_location location = std::source_location::current()) {
+         dst_buffer.Nx2MarkGpuWrite(CurrentTick());
+         CopyBuffer(static_cast<VkBuffer>(dst_buffer), src_buffer, copies, barrier,
+-                   can_reorder_upload);
++                   can_reorder_upload, location);
+     }
+ 
+     void ClearBuffer(Buffer& dest_buffer, u32 offset, size_t size, u32 value) {
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+index b6d46a543c..24b1e8fff4 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -411,7 +411,7 @@ std::optional<double> Scheduler::GpuBusyMs() const {
+     return gpu_busy->ms;
+ }
+ 
+-void Scheduler::OpenHoistSlot() {
++void Scheduler::OpenHoistSlot(bool leading_barrier) {
+     JoinRecorders();
+     hoist_slot.reset();
+     hoist_awaits_pass = false;
+@@ -419,10 +419,22 @@ void Scheduler::OpenHoistSlot() {
+         return;
+     }
+     auto slot = std::make_shared<std::vector<HoistedCommand>>();
+-    Record([this, slot](vk::CommandBuffer cmdbuf) {
++    Record([this, slot, leading_barrier](vk::CommandBuffer cmdbuf) {
+         // NX2 (EDEN_NX2_MESH_BATCH): the hoisted dispatches skip their own barriers and share
+         // one compute -> graphics barrier after the last of them.
+         const bool batched = !slot->empty() && VideoCommon::Nx2MeshHoist::BatchEnabled();
++        if (leading_barrier && !slot->empty()) {
++            // NX2 mesh hoist pass: no in-place dispatch ordered the earlier writes before this
++            // slot's dispatches.
++            const VkMemoryBarrier barrier{
++                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++                .pNext = nullptr,
++                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
++                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++            };
++            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, barrier);
++        }
+         running_batched_hoist_slot = batched;
+         for (const HoistedCommand& command : *slot) {
+             command(cmdbuf);
+@@ -680,6 +692,11 @@ void Scheduler::RequestRenderpass(const Framebuffer* framebuffer, std::source_lo
+     }
+     // Ends any active pass and realizes a deferred clear
+     EndRenderPass();
++    // NX2 mesh hoist pass: a slot before every pass, for its first emulated mesh draw.
++    if (!hoist_awaits_pass && !uploads_pending && VideoCommon::Nx2MeshHoist::Enabled(false) &&
++        VideoCommon::Nx2MeshHoist::PassSlots()) {
++        OpenHoistSlot(true);
++    }
+     BeginRenderPassImpl(framebuffer, renderpass, nullptr, 0);
+ }
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.h b/src/video_core/renderer_vulkan/vk_scheduler.h
+index 82b2ab030a..99d385c9fb 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.h
++++ b/src/video_core/renderer_vulkan/vk_scheduler.h
+@@ -191,7 +191,7 @@ public:
+     /// Call outside a render pass, right before requesting one: leaves a slot at this point of the
+     /// command buffer. While the pass that begins next stays the active one, Hoist runs commands
+     /// at the slot, before that pass, so they need not end it.
+-    void OpenHoistSlot();
++    void OpenHoistSlot(bool leading_barrier = false);
+ 
+     /// Drops the slot: what is recorded next may write what a hoisted command would read.
+     void CloseHoistSlot() {

@@ -807,6 +807,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-perf-addons.patch"
 
+      - name: Handle programs do float index math and take any per-invocation table index (EDEN_NX2_HANDLE_ANY_INDEX, on unless 0)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-handle-any-index.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

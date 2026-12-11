@@ -1,0 +1,175 @@
+diff --git a/src/video_core/engines/puller.cpp b/src/video_core/engines/puller.cpp
+index ba1dc446dd..ab4e3d6910 100644
+--- a/src/video_core/engines/puller.cpp
++++ b/src/video_core/engines/puller.cpp
+@@ -6,6 +6,7 @@
+ #include <atomic>
+ #include <string>
+ #include <array>
++#include <bit>
+ #include <optional>
+ #include <chrono>
+ #include <cstdlib>
+@@ -352,6 +353,72 @@ void Nx2DrainForAcquire(DmaPusher& dma_pusher, const Puller::PendingAcquire& acq
+     Nx2ReportAcquireWhy();
+ }
+ 
++// NX2 acquire fast: EDEN_NX2_ACQUIRE_FAST_OFF (live) makes chosen answers of CheckWithoutDrain
++// drain instead, to find which one lets a game read what has not landed (Ocarina's lighting
++// blocks go away with every acquire drained, EDEN_NX2_DELAY_OP_FENCES=128). Each answer is counted
++// every 10 s (NX2_ACQUIRE_FAST).
++enum Nx2Fast : u32 {
++    Nx2FastSettledMet = 1,       ///< The settled word meets it, no release queued
++    Nx2FastSettledByQueued = 2,  ///< The settled word meets it by a queued release
++    Nx2FastSettledNotMet = 4,    ///< Every write sent leaves it short
++    Nx2FastShimPass = 8,         ///< Syncpoint shim word met now
++    Nx2FastTrustRelease = 16,    ///< Trust: the last release meets it, only unplaced stores follow
++    Nx2FastTrustSeen = 32,       ///< Trust: memory meets it, writes queued before
++    Nx2FastTrustAnywhere = 64,   ///< Trust: memory meets it, only unplaced stores queued
++    Nx2FastReachByQueued = 128,  ///< Reach acquire met by a queued release
++    Nx2FastReachShort = 256,     ///< Reach acquire: the queued release falls short
++    Nx2FastReachMet = 512,       ///< Reach acquire met by memory
++    Nx2FastReachNotMet = 1024,   ///< Reach acquire not met by memory
++};
++constexpr size_t Nx2FastCount = 11;
++
++u32 Nx2AcquireFastOff() {
++    static std::atomic<s64> checked{-1};
++    static std::atomic<u32> mask{0};
++    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    if (checked.exchange(now, std::memory_order_relaxed) != now) {
++        const std::string value = VideoCommon::Nx2LiveSwitch("EDEN_NX2_ACQUIRE_FAST_OFF");
++        mask.store(static_cast<u32>(std::strtoul(value.c_str(), nullptr, 10)) & 2047,
++                   std::memory_order_relaxed);
++    }
++    return mask.load(std::memory_order_relaxed);
++}
++
++/// Whether the acquire check may give this answer; counts it either way.
++bool Nx2FastAllowed(u32 answer) {
++    static std::array<std::atomic<u64>, Nx2FastCount> taken{};
++    static std::array<std::atomic<u64>, Nx2FastCount> drained{};
++    static std::atomic<s64> reported_at{};
++    const u32 off = Nx2AcquireFastOff();
++    const bool allowed = (off & answer) == 0;
++    const size_t index = static_cast<size_t>(std::countr_zero(answer));
++    if (index < Nx2FastCount) {
++        (allowed ? taken : drained)[index].fetch_add(1, std::memory_order_relaxed);
++    }
++    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    s64 last = reported_at.load(std::memory_order_relaxed);
++    if (now - last >= 10 &&
++        reported_at.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
++        std::array<u64, Nx2FastCount> t{}, d{};
++        for (size_t i = 0; i < Nx2FastCount; ++i) {
++            t[i] = taken[i].exchange(0, std::memory_order_relaxed);
++            d[i] = drained[i].exchange(0, std::memory_order_relaxed);
++        }
++        LOG_INFO(HW_GPU,
++                 "NX2_ACQUIRE_FAST 10 s (answers given/drained instead): settled met {}/{}, "
++                 "settled by queued {}/{}, settled not met {}/{}, shim {}/{}, trust release {}/{}, "
++                 "trust seen {}/{}, trust anywhere {}/{}, reach by queued {}/{}, reach short "
++                 "{}/{}, reach met {}/{}, reach not met {}/{}; EDEN_NX2_ACQUIRE_FAST_OFF={}",
++                 t[0], d[0], t[1], d[1], t[2], d[2], t[3], d[3], t[4], d[4], t[5], d[5], t[6], d[6],
++                 t[7], d[7], t[8], d[8], t[9], d[9], t[10], d[10], off);
++    }
++    return allowed;
++}
++
+ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire,
+                                u64& release) {
+     g_nx2_why.why = Nx2DrainWhy::Other; // NX2 acquire why
+@@ -375,7 +442,10 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
+             split.SettledWordAt(dma_pusher.memory_manager, acquire.address, *device, why);
+         if (settled && acquire.Matches(settled->value)) {
+             if (!settled->release) {
+-                return AcquireCheck::Met;
++                return Nx2FastAllowed(Nx2FastSettledMet) ? AcquireCheck::Met : AcquireCheck::Drain;
++            }
++            if (!Nx2FastAllowed(Nx2FastSettledByQueued)) {
++                return AcquireCheck::Drain;
+             }
+             release = *settled->release;
+             return AcquireCheck::MetByQueued;
+@@ -383,12 +453,14 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
+         if (settled && Nx2SettledNotMet()) {
+             // What every write sent to the word leaves there falls short: only a release not sent
+             // yet meets it, as for a reach acquire whose queued release falls short.
+-            return AcquireCheck::NotMet;
++            return Nx2FastAllowed(Nx2FastSettledNotMet) ? AcquireCheck::NotMet
++                                                        : AcquireCheck::Drain;
+         }
+         if (!settled && why == VideoCommon::AcquireUnsettled::Elsewhere) {
+             // NX2 shim acquires: the word only advances; met now, it stays met.
+             const auto met_now = Nx2ShimAcquireMetNow(dma_pusher, acquire, *device);
+-            if (met_now && *met_now && Nx2ShimAcquirePass()) {
++            if (met_now && *met_now && Nx2ShimAcquirePass() &&
++                Nx2FastAllowed(Nx2FastShimPass)) {
+                 return AcquireCheck::Met;
+             }
+         }
+@@ -444,7 +516,7 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
+                 }
+             }
+             if (nx2_why.why == Nx2DrainWhy::ReleaseThenStores && nx2_why.note_meets &&
+-                Nx2AcquireTrust()) {
++                Nx2AcquireTrust() && Nx2FastAllowed(Nx2FastTrustRelease)) {
+                 // The last release to the word meets it and only unplaced shader stores follow
+                 // it: as MetByQueued, checked on the back as below.
+                 split.Defer(
+@@ -490,7 +562,7 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
+                     refused[3].fetch_add(1, std::memory_order_relaxed); // Passed: counted only
+                 }
+             }
+-            if (nx2_seen_met) {
++            if (nx2_seen_met && Nx2FastAllowed(Nx2FastTrustSeen)) {
+                 // Memory (or the mirror shadow) meets it and no release to the word is queued:
+                 // writes queued before may still change it. The back reads the word once they
+                 // ran; one that no longer meets the acquire turns the trust off.
+@@ -520,7 +592,7 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
+                 return AcquireCheck::Met;
+             }
+             if (nx2_why.why == Nx2DrainWhy::AnywhereWrites && nx2_why.met_before &&
+-                Nx2AcquireTrust()) {
++                Nx2AcquireTrust() && Nx2FastAllowed(Nx2FastTrustAnywhere)) {
+                 // Memory meets it and only unplaced shader stores are queued: the back checks,
+                 // where they have run, that none wrote the word's page.
+                 split.Defer(
+@@ -550,6 +622,9 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
+     }
+     if (const auto queued = split.QueuedSemaphoreWriteAt(*device)) {
+         if (queued->known && acquire.Matches(queued->payload)) {
++            if (!Nx2FastAllowed(Nx2FastReachByQueued)) {
++                return AcquireCheck::Drain;
++            }
+             release = queued->position;
+             return AcquireCheck::MetByQueued;
+         }
+@@ -559,7 +634,8 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
+             if (queued->known && !queued->at_least) {
+                 // The word will hold the value, which falls short. Waiting without a drain never
+                 // passes it early; the 1 ms valve drains for writes the front did not note.
+-                return AcquireCheck::NotMet;
++                return Nx2FastAllowed(Nx2FastReachShort) ? AcquireCheck::NotMet
++                                                         : AcquireCheck::Drain;
+             }
+             VideoCommon::Count(stats.drain_queued);
+             if (VideoCommon::g_acquire_counting && !queued->known) {
+@@ -571,9 +647,10 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
+             return AcquireCheck::Drain;
+         }
+     }
+-    return acquire.Matches(dma_pusher.memory_manager.Read<u32>(acquire.address))
+-               ? AcquireCheck::Met
+-               : AcquireCheck::NotMet;
++    if (acquire.Matches(dma_pusher.memory_manager.Read<u32>(acquire.address))) {
++        return Nx2FastAllowed(Nx2FastReachMet) ? AcquireCheck::Met : AcquireCheck::Drain;
++    }
++    return Nx2FastAllowed(Nx2FastReachNotMet) ? AcquireCheck::NotMet : AcquireCheck::Drain;
+ }
+ 
+ // EDEN_NX2_ACQUIRE_VERIFY=1: drains anyway and counts where the word after the drain disagrees

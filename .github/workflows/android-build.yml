@@ -811,6 +811,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-handle-any-index.patch"
 
+      - name: Acquire answers without a drain can each be turned into drains (EDEN_NX2_ACQUIRE_FAST_OFF, live) and are counted
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-acquire-fast.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

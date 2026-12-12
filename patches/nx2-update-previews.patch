@@ -1,0 +1,203 @@
+diff --git a/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/BooleanSetting.kt b/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/BooleanSetting.kt
+index bdbb66270a..2061d39769 100644
+--- a/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/BooleanSetting.kt
++++ b/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/BooleanSetting.kt
+@@ -47,6 +47,7 @@ enum class BooleanSetting(override val key: String) : AbstractBooleanSetting {
+     ENABLE_QLAUNCH_BUTTON("enable_qlaunch_button"),
+ 
+     ENABLE_UPDATE_CHECKS("enable_update_checks"),
++    ENABLE_PREVIEW_UPDATES("enable_preview_updates"),
+     JOYSTICK_REL_CENTER("joystick_rel_center"),
+     DPAD_SLIDE("dpad_slide"),
+     HAPTIC_FEEDBACK("haptic_feedback"),
+diff --git a/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/view/SettingsItem.kt b/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/view/SettingsItem.kt
+index 0ff62fbd07..3da314f309 100644
+--- a/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/view/SettingsItem.kt
++++ b/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/view/SettingsItem.kt
+@@ -987,6 +987,13 @@ abstract class SettingsItem(
+                     descriptionId = R.string.enable_update_checks_description,
+                 )
+             )
++            put(
++                SwitchSetting(
++                    BooleanSetting.ENABLE_PREVIEW_UPDATES,
++                    titleId = R.string.enable_preview_updates,
++                    descriptionId = R.string.enable_preview_updates_description,
++                )
++            )
+             put(
+                 SwitchSetting(
+                     BooleanSetting.ENABLE_QUICK_SETTINGS,
+diff --git a/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/ui/SettingsFragmentPresenter.kt b/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/ui/SettingsFragmentPresenter.kt
+index b59e066258..c4071e6623 100644
+--- a/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/ui/SettingsFragmentPresenter.kt
++++ b/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/ui/SettingsFragmentPresenter.kt
+@@ -1352,6 +1352,7 @@ class SettingsFragmentPresenter(
+ 
+             if (NativeLibrary.isUpdateCheckerEnabled()) {
+                 add(BooleanSetting.ENABLE_UPDATE_CHECKS.key)
++                add(BooleanSetting.ENABLE_PREVIEW_UPDATES.key)
+             }
+ 
+             add(BooleanSetting.ENABLE_QUICK_SETTINGS.key)
+diff --git a/src/android/app/src/main/jni/android_settings.h b/src/android/app/src/main/jni/android_settings.h
+index eea6ec0869..345d262687 100644
+--- a/src/android/app/src/main/jni/android_settings.h
++++ b/src/android/app/src/main/jni/android_settings.h
+@@ -61,6 +61,8 @@ namespace AndroidSettings {
+         Settings::Setting<s32> app_language{linkage, 0, "app_language", Settings::Category::Android};
+         Settings::Setting<bool> enable_update_checks{linkage, true, "enable_update_checks",
+                                                   Settings::Category::Android};
++        Settings::Setting<bool> enable_preview_updates{linkage, false, "enable_preview_updates",
++                                                       Settings::Category::Android};
+         Settings::Setting<bool> enable_folder_button{linkage, true, "enable_folder_button",
+                                                   Settings::Category::Android};
+         Settings::Setting<bool> enable_qlaunch_button{linkage, false, "enable_qlaunch_button",
+diff --git a/src/android/app/src/main/jni/native.cpp b/src/android/app/src/main/jni/native.cpp
+index c5937d49df..ffe3159cda 100644
+--- a/src/android/app/src/main/jni/native.cpp
++++ b/src/android/app/src/main/jni/native.cpp
+@@ -89,6 +89,7 @@ extern "C" {
+ #include "frontend_common/config.h"
+ #include "frontend_common/firmware_manager.h"
+ #ifdef ENABLE_UPDATE_CHECKER
++#include "android_settings.h"
+ #include "frontend_common/update_checker.h"
+ #endif
+ #include "hid_core/frontend/emulated_controller.h"
+@@ -2017,7 +2018,8 @@ JNIEXPORT jboolean JNICALL Java_io_github_zortos293_lichii_NativeLibrary_isNight
+ JNIEXPORT jobject JNICALL Java_io_github_zortos293_lichii_NativeLibrary_checkForUpdate(
+         JNIEnv* env,
+         jobject obj) {
+-    std::optional<Common::Net::Release> release = UpdateChecker::GetUpdate();
++    std::optional<Common::Net::Release> release =
++        UpdateChecker::GetUpdate(AndroidSettings::values.enable_preview_updates.GetValue());
+     if (!release) return nullptr;
+ 
+     const std::string tag = release->tag;
+diff --git a/src/android/app/src/main/res/values/strings.xml b/src/android/app/src/main/res/values/strings.xml
+index 9a9ce40a41..813fdb5830 100644
+--- a/src/android/app/src/main/res/values/strings.xml
++++ b/src/android/app/src/main/res/values/strings.xml
+@@ -236,6 +236,8 @@
+     <string name="add_directory_success">New game directory added successfully </string>
+     <string name="enable_update_checks">Check for Updates</string>
+     <string name="enable_update_checks_description">Check for updates on launch, and optionally download and install the new update.</string>
++    <string name="enable_preview_updates">Experimental: Preview Builds</string>
++    <string name="enable_preview_updates_description">Also offer preview builds when checking for updates. They come out more often and have the newest fixes, but are less tested than regular releases.</string>
+     <string name="update_available">Update Available</string>
+     <string name="update_available_description">A new version is available: %1$s\n\nWould you like to download it?</string>
+     <string name="downloading_update">Downloading Update</string>
+diff --git a/src/common/net/net.cpp b/src/common/net/net.cpp
+index 1bd92feb97..4ca1d941a5 100644
+--- a/src/common/net/net.cpp
++++ b/src/common/net/net.cpp
+@@ -91,7 +91,11 @@ std::vector<Asset> Release::GetPlatformAssets(std::string_view platform,
+         const std::string_view number =
+             std::string_view{tag}.starts_with("build-") ? std::string_view{tag}.substr(6)
+                                                         : std::string_view{tag};
+-        const auto filename = fmt::format("Eden-NX2-Android-build{}-standard.apk", number);
++        // Preview builds (lichii-test-N) ship Eden-NX2-Android-lichii-test-N.apk.
++        const auto filename =
++            std::string_view{tag}.starts_with("lichii-test-")
++                ? fmt::format("Eden-NX2-Android-{}.apk", tag)
++                : fmt::format("Eden-NX2-Android-build{}-standard.apk", number);
+         for (const auto& asset : assets) {
+             if (asset == host_url + path + filename) {
+                 return {{.name = "Standard", .url = host_url, .path = path + filename,
+diff --git a/src/frontend_common/update_checker.cpp b/src/frontend_common/update_checker.cpp
+index dd578d471f..c4d04102d2 100644
+--- a/src/frontend_common/update_checker.cpp
++++ b/src/frontend_common/update_checker.cpp
+@@ -14,12 +14,16 @@ namespace UpdateChecker {
+ 
+ namespace {
+ 
+-std::optional<u64> ParseBuildNumber(std::string_view tag) {
++std::optional<u64> ParseBuildNumber(std::string_view tag, bool include_previews = false) {
+     constexpr std::string_view prefix = "build-";
+-    if (!tag.starts_with(prefix)) {
++    constexpr std::string_view preview_prefix = "lichii-test-";
++    if (tag.starts_with(prefix)) {
++        tag.remove_prefix(prefix.size());
++    } else if (include_previews && tag.starts_with(preview_prefix)) {
++        tag.remove_prefix(preview_prefix.size());
++    } else {
+         return std::nullopt;
+     }
+-    tag.remove_prefix(prefix.size());
+     u64 number{};
+     const auto [end, error] = std::from_chars(tag.data(), tag.data() + tag.size(), number);
+     if (error != std::errc{} || end != tag.data() + tag.size() || number == 0) {
+@@ -40,7 +44,8 @@ Failure ClassifyFailure(int status) {
+ std::optional<Common::Net::Release> SelectUpdate(std::span<const Common::Net::Release> releases,
+                                                  std::string_view build_tag,
+                                                  std::string_view platform,
+-                                                 Common::Net::LinuxPackage package) {
++                                                 Common::Net::LinuxPackage package,
++                                                 bool include_previews) {
+     auto newest = ParseBuildNumber(build_tag);
+     if (!newest) {
+         return std::nullopt;
+@@ -48,7 +53,7 @@ std::optional<Common::Net::Release> SelectUpdate(std::span<const Common::Net::Re
+ 
+     const Common::Net::Release* selected = nullptr;
+     for (const auto& release : releases) {
+-        const auto number = ParseBuildNumber(release.tag);
++        const auto number = ParseBuildNumber(release.tag, include_previews);
+         if (number && *number > *newest && !release.GetPlatformAssets(platform, package).empty()) {
+             newest = number;
+             selected = &release;
+@@ -61,7 +66,7 @@ bool IsReleaseBuild(std::string_view build_tag, std::string_view platform) {
+     return ParseBuildNumber(build_tag) && !platform.empty();
+ }
+ 
+-CheckResult Check() {
++CheckResult Check(bool include_previews) {
+     if (!IsReleaseBuild(Common::g_build_release_tag, Common::g_build_release_platform)) {
+         return {.failure = Failure::NotReleaseBuild};
+     }
+@@ -75,15 +80,19 @@ CheckResult Check() {
+ 
+     auto update = SelectUpdate(list.releases, Common::g_build_release_tag,
+                                Common::g_build_release_platform,
+-                               Common::Net::CurrentLinuxPackage());
++                               Common::Net::CurrentLinuxPackage(), include_previews);
+     if (update) {
+         LOG_INFO(Frontend, "Received update {}", update->title);
++    } else {
++        LOG_INFO(Frontend, "Update check: nothing newer than {} among {} releases (previews {})",
++                 Common::g_build_release_tag, list.releases.size(),
++                 include_previews ? "included" : "not included");
+     }
+     return {.update = std::move(update)};
+ }
+ 
+-std::optional<Common::Net::Release> GetUpdate() {
+-    return Check().update;
++std::optional<Common::Net::Release> GetUpdate(bool include_previews) {
++    return Check(include_previews).update;
+ }
+ 
+ } // namespace UpdateChecker
+diff --git a/src/frontend_common/update_checker.h b/src/frontend_common/update_checker.h
+index f0be131dde..1ad322c91c 100644
+--- a/src/frontend_common/update_checker.h
++++ b/src/frontend_common/update_checker.h
+@@ -38,10 +38,13 @@ Failure ClassifyFailure(int status);
+ // Whether a build with this tag and platform can be compared against published releases.
+ bool IsReleaseBuild(std::string_view build_tag, std::string_view platform);
+ 
+-CheckResult Check();
+-std::optional<Common::Net::Release> GetUpdate();
++// include_previews (Eden NX2 Android): also offer preview builds (lichii-test-N releases). Main
++// and preview releases share one build number sequence, so the newest of either is offered.
++CheckResult Check(bool include_previews = false);
++std::optional<Common::Net::Release> GetUpdate(bool include_previews = false);
+ std::optional<Common::Net::Release> SelectUpdate(
+     std::span<const Common::Net::Release> releases, std::string_view build_tag,
+-    std::string_view platform, Common::Net::LinuxPackage package = Common::Net::LinuxPackage::Any);
++    std::string_view platform, Common::Net::LinuxPackage package = Common::Net::LinuxPackage::Any,
++    bool include_previews = false);
+ 
+ } // namespace UpdateChecker

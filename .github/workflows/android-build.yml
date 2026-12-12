@@ -815,6 +815,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-acquire-fast.patch"
 
+      - name: Update option for experimental preview builds (lichii-test-N releases); each update check is logged
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-update-previews.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

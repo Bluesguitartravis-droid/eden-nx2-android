@@ -1,0 +1,403 @@
+diff --git a/src/android/app/src/main/java/io/github/zortos293/lichii/fragments/EmulationFragment.kt b/src/android/app/src/main/java/io/github/zortos293/lichii/fragments/EmulationFragment.kt
+index 109601661c..74aa2bb9f6 100644
+--- a/src/android/app/src/main/java/io/github/zortos293/lichii/fragments/EmulationFragment.kt
++++ b/src/android/app/src/main/java/io/github/zortos293/lichii/fragments/EmulationFragment.kt
+@@ -65,6 +65,8 @@ import kotlinx.coroutines.ensureActive
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
+ import io.github.zortos293.lichii.HomeNavigationDirections
++import androidx.preference.PreferenceManager
++import io.github.zortos293.lichii.LichiiApplication
+ import io.github.zortos293.lichii.NativeLibrary
+ import io.github.zortos293.lichii.R
+ import io.github.zortos293.lichii.activities.EmulationActivity
+@@ -127,6 +129,9 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+ 
+     private var game: Game? = null
+ 
++    // NX2 performance options (nx2_perf_addons.h): asked once per game, before its first start.
++    private var nx2PerfAsking = false
++
+     private val emulationViewModel: EmulationViewModel by activityViewModels()
+     private val driverViewModel: DriverViewModel by activityViewModels()
+ 
+@@ -1038,19 +1043,77 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+                 !NativeLibrary.isRunning() &&
+                 !NativeLibrary.isPaused()
+             ) {
+-                if (!DirectoryInitialization.areDirectoriesReady) {
+-                    DirectoryInitialization.start()
+-                }
++                val start = {
++                    if (!DirectoryInitialization.areDirectoriesReady) {
++                        DirectoryInitialization.start()
++                    }
+ 
+-                updateScreenLayout()
++                    updateScreenLayout()
+ 
+-                emulationState.run(emulationActivity!!.isActivityRecreated)
++                    emulationState.run(emulationActivity!!.isActivityRecreated)
++                }
++                val asking = nx2AskPerfOptions {
++                    if (_binding != null && !NativeLibrary.isRunning() && !NativeLibrary.isPaused()) {
++                        start()
++                    }
++                }
++                if (!asking) {
++                    start()
++                }
+             }
+         }
+ 
+         driverViewModel.onLaunchGame()
+     }
+ 
++    /**
++     * NX2: the first time a game with performance options starts, asks whether to turn them on;
++     * either way they stay in the game's Add-ons. True while the question shows; [onAnswered]
++     * starts the game once it is answered. Lab launches (Nx2Bridge) don't ask.
++     */
++    private fun nx2AskPerfOptions(onAnswered: () -> Unit): Boolean {
++        if (nx2PerfAsking) {
++            return true
++        }
++        val currentGame = game ?: return false
++        if (requireActivity().intent.getBooleanExtra(NX2_SKIP_PERF_PROMPT, false)) {
++            return false
++        }
++        val options = runCatching { NativeConfig.nx2PerfOptions(currentGame.programId) }
++            .getOrNull()
++        if (options.isNullOrEmpty()) {
++            return false
++        }
++        val preferences = PreferenceManager.getDefaultSharedPreferences(LichiiApplication.appContext)
++        val key = "nx2_perf_asked_${currentGame.programId}"
++        if (preferences.getBoolean(key, false)) {
++            return false
++        }
++        nx2PerfAsking = true
++        val answer = { on: Boolean ->
++            NativeConfig.nx2SetPerfOptions(currentGame.programId, on)
++            NativeConfig.saveGlobalConfig()
++            preferences.edit().putBoolean(key, true).apply()
++            nx2PerfAsking = false
++            onAnswered()
++        }
++        val names = options.joinToString("\n") {
++            "• " + it.removePrefix("Performance: ").removeSuffix(" (built-in)")
++        }
++        MaterialAlertDialogBuilder(requireContext())
++            .setTitle("Performance options")
++            .setMessage(
++                "${currentGame.title} has performance options:\n\n$names\n\n" +
++                    "Turn them on? You can turn each one on or off later in the game's " +
++                    "Add-ons (Updates, DLC & Mods)."
++            )
++            .setPositiveButton("Turn on") { _, _ -> answer(true) }
++            .setNegativeButton("Not now") { _, _ -> answer(false) }
++            .setCancelable(false)
++            .show()
++        return true
++    }
++
+     override fun onConfigurationChanged(newConfig: Configuration) {
+         super.onConfigurationChanged(newConfig)
+         val b = _binding ?: return
+@@ -2491,6 +2554,9 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+     }
+ 
+     companion object {
++        /** Intent extra: start without the NX2 performance options question (Lab launches). */
++        const val NX2_SKIP_PERF_PROMPT = "nx2_skip_perf_prompt"
++
+         private val AMIIBO_MIME_TYPES =
+             arrayOf("application/octet-stream", "application/x-binary", "*/*")
+         private val perfStatsUpdateHandler = Handler(Looper.myLooper()!!)
+diff --git a/src/android/app/src/main/java/io/github/zortos293/lichii/nx2/Nx2Bridge.kt b/src/android/app/src/main/java/io/github/zortos293/lichii/nx2/Nx2Bridge.kt
+index 1d7350f503..3094b1d58b 100644
+--- a/src/android/app/src/main/java/io/github/zortos293/lichii/nx2/Nx2Bridge.kt
++++ b/src/android/app/src/main/java/io/github/zortos293/lichii/nx2/Nx2Bridge.kt
+@@ -1184,6 +1184,8 @@ internal object Nx2Tools {
+             action = Intent.ACTION_VIEW
+             data = Uri.parse(path)
+             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++            // The performance options question is for the player, not for Lab launches.
++            putExtra(io.github.zortos293.lichii.fragments.EmulationFragment.NX2_SKIP_PERF_PROMPT, true)
+             // Loose ExeFS games (".../exefs/main") have no file extension the game screen knows, so
+             // it can't open them from the URI ("No game found"). Hand it the cached Game, as the game
+             // list does.
+diff --git a/src/android/app/src/main/java/io/github/zortos293/lichii/utils/NativeConfig.kt b/src/android/app/src/main/java/io/github/zortos293/lichii/utils/NativeConfig.kt
+index 53286bbce1..6e24d90329 100644
+--- a/src/android/app/src/main/java/io/github/zortos293/lichii/utils/NativeConfig.kt
++++ b/src/android/app/src/main/java/io/github/zortos293/lichii/utils/NativeConfig.kt
+@@ -162,6 +162,14 @@ object NativeConfig {
+     @Synchronized
+     external fun setDisabledAddons(programId: String, disabledAddons: Array<String>)
+ 
++    /** NX2: the names of [programId]'s performance options in Add-Ons (empty: none). */
++    @Synchronized
++    external fun nx2PerfOptions(programId: String): Array<String>
++
++    /** NX2: checks or unchecks all of [programId]'s performance options. */
++    @Synchronized
++    external fun nx2SetPerfOptions(programId: String, on: Boolean)
++
+     /**
+      * Gets an array of [OverlayControlData] from settings
+      *
+diff --git a/src/android/app/src/main/jni/native_config.cpp b/src/android/app/src/main/jni/native_config.cpp
+index 5e023cad7c..b5408c9e0e 100644
+--- a/src/android/app/src/main/jni/native_config.cpp
++++ b/src/android/app/src/main/jni/native_config.cpp
+@@ -17,6 +17,7 @@
+ #include "frontend_common/config.h"
+ #include "frontend_common/settings_generator.h"
+ #include "native.h"
++#include "video_core/nx2_perf_addons.h"
+ #ifdef HAS_RESHADE
+ #include "video_core/post_processing/fx_chain.h"
+ #endif
+@@ -386,6 +387,28 @@ void Java_io_github_zortos293_lichii_utils_NativeConfig_setDisabledAddons(JNIEnv
+         FileSys::StoredDisabledAddons(program_id, std::move(disabled_addons));
+ }
+ 
++// NX2 performance options (nx2_perf_addons.h): their names for a game, and the launch question's
++// answer.
++jobjectArray Java_io_github_zortos293_lichii_utils_NativeConfig_nx2PerfOptions(JNIEnv* env,
++                                                                             jobject obj,
++                                                                             jstring jprogramId) {
++    const auto names = Nx2PerfAddons::Names(EmulationSession::GetProgramId(env, jprogramId));
++    jobjectArray array = env->NewObjectArray(static_cast<jsize>(names.size()),
++                                             Common::Android::GetStringClass(),
++                                             Common::Android::ToJString(env, ""));
++    for (size_t i = 0; i < names.size(); ++i) {
++        env->SetObjectArrayElement(array, static_cast<jsize>(i),
++                                   Common::Android::ToJString(env, names[i]));
++    }
++    return array;
++}
++
++void Java_io_github_zortos293_lichii_utils_NativeConfig_nx2SetPerfOptions(JNIEnv* env, jobject obj,
++                                                                        jstring jprogramId,
++                                                                        jboolean on) {
++    Nx2PerfAddons::SetAll(EmulationSession::GetProgramId(env, jprogramId), on != JNI_FALSE);
++}
++
+ jobjectArray Java_io_github_zortos293_lichii_utils_NativeConfig_getOverlayControlData(JNIEnv* env,
+                                                                               jobject obj) {
+     jobjectArray joverlayControlDataArray =
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index b9efaa762c..cd34fc8bba 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -4,6 +4,7 @@
+ #include <unwind.h>
+ #endif
+ #include <cstdint>
++#include "video_core/nx2_perf_addons.h"
+ #include <string>
+ #include "core/hardware_properties.h"
+ #include <ctime>
+@@ -634,6 +635,8 @@ struct System::Impl {
+ 
+         // Expose program id to dump sites and other global readers.
+         Settings::SetCurrentProgramID(params.program_id);
++        // NX2: the game's performance options checked in Add-Ons, as switches.
++        Nx2PerfAddons::Apply(params.program_id);
+ 
+         // Eden NX2 Android: dump guest threads when presentation stops (NX2_HANG).
+         {
+diff --git a/src/core/file_sys/patch_manager.cpp b/src/core/file_sys/patch_manager.cpp
+index fd3829ed74..2a640661af 100644
+--- a/src/core/file_sys/patch_manager.cpp
++++ b/src/core/file_sys/patch_manager.cpp
+@@ -26,6 +26,7 @@
+ #include "core/file_sys/nx2_oot_detail.h"
+ #include "core/file_sys/patch_manager.h"
+ #include "video_core/nx2_foliage_addons.h"
++#include "video_core/nx2_perf_addons.h"
+ #include "core/file_sys/registered_cache.h"
+ #include "core/file_sys/romfs.h"
+ #include "core/file_sys/vfs/vfs_cached.h"
+@@ -918,6 +919,38 @@ constexpr std::array BUILTIN_PATCHES{
+                        "ground and leafless trees. About 25% faster in Hyrule Field on the AYN "
+                        "Odin 3. Restart the game to apply.",
+     },
++    // NX2 performance options (nx2_perf_addons.h): no code patch; set as switches when the game
++    // starts (Nx2PerfAddons::Apply).
++    BuiltinPatch{
++        .name = Nx2PerfAddons::kOcclusionReuse,
++        .title_id = Nx2PerfAddons::kOcarina,
++        .off_by_default = true,
++        .description = "Measures which objects are hidden on one frame in 8 and reuses the "
++                       "result on the others. About 24% faster in Kokiri Forest on the AYN Odin "
++                       "3. Restart the game to apply.",
++    },
++    BuiltinPatch{
++        .name = Nx2PerfAddons::kThreadPinning,
++        .title_id = Nx2PerfAddons::kOcarina,
++        .off_by_default = true,
++        .description = "Gives the emulated GPU's two threads a fast CPU core each (Android). "
++                       "About 15% faster; the phone may run a little warmer. Restart Eden to "
++                       "apply.",
++    },
++    BuiltinPatch{
++        .name = Nx2PerfAddons::kAcquireTrust,
++        .title_id = Nx2PerfAddons::kOcarina,
++        .off_by_default = true,
++        .description = "Lets the emulated GPU skip waits whose result it can already read. About "
++                       "2% faster. Restart the game to apply.",
++    },
++    BuiltinPatch{
++        .name = Nx2PerfAddons::kEarlyUploads,
++        .title_id = Nx2PerfAddons::kOcarina,
++        .off_by_default = true,
++        .description = "Moves buffer uploads ahead of the drawing that follows them. About 1% "
++                       "faster. Restart the game to apply.",
++    },
+ };
+ 
+ } // Anonymous namespace
+diff --git a/src/video_core/nx2_live_switch.h b/src/video_core/nx2_live_switch.h
+index 25254d1395..a0214cbb17 100644
+--- a/src/video_core/nx2_live_switch.h
++++ b/src/video_core/nx2_live_switch.h
+@@ -53,6 +53,11 @@ inline std::string Nx2LiveSwitch(const char* name) {
+                 }
+             }
+             std::fclose(file);
++            if (found.empty()) {
++                // Not named there: the environment (a game's performance options, nx2_perf_addons.h).
++                const char* const env = std::getenv(name);
++                found = env != nullptr ? env : "";
++            }
+             entry->value = found;
+         }
+     }
+diff --git a/src/video_core/nx2_perf_addons.h b/src/video_core/nx2_perf_addons.h
+new file mode 100644
+index 0000000000..a954389f95
+--- /dev/null
++++ b/src/video_core/nx2_perf_addons.h
+@@ -0,0 +1,120 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdlib>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "common/common_types.h"
++#include "common/logging.h"
++#include "common/settings.h"
++
++// NX2 performance options (patches/nx2-perf-addons.patch): per-game switches listed as built-ins
++// in the game's Add-Ons (Updates, DLC & Mods), off until checked. Android asks once, the first
++// time such a game starts, whether to turn them all on. They are applied when the game starts, as
++// environment switches; a switch already set when Eden started (the Lab's switches file) wins.
++namespace Nx2PerfAddons {
++
++inline constexpr u64 kOcarina = 0x0400486024DEC000ULL;
++
++struct Option {
++    u64 title_id;
++    std::string_view name;
++    const char* switch_name;
++    const char* value;
++};
++
++inline constexpr std::string_view kOcclusionReuse = "Performance: Occlusion Reuse (built-in)";
++inline constexpr std::string_view kThreadPinning = "Performance: GPU Thread Pinning (built-in)";
++inline constexpr std::string_view kAcquireTrust = "Performance: Acquire Trust (built-in)";
++inline constexpr std::string_view kEarlyUploads = "Performance: Early Uploads (built-in)";
++
++inline constexpr std::array<Option, 4> kOptions{{
++    {kOcarina, kOcclusionReuse, "EDEN_NX2_ZPASS_REUSE", "8"},
++    {kOcarina, kThreadPinning, "EDEN_NX2_GPU_PIN", "1"},
++    {kOcarina, kAcquireTrust, "EDEN_NX2_ACQUIRE_TRUST", "1"},
++    {kOcarina, kEarlyUploads, "EDEN_NX2_UPLOAD_AFTER_PRIOR", "1"},
++}};
++
++/// The add-on key a checked off-by-default built-in is stored as (FileSys::EnabledAddonKey).
++[[nodiscard]] inline std::string Key(std::string_view name) {
++    return std::string{"+"} + std::string{name};
++}
++
++/// Whether `name` is checked in `title_id`'s Add-Ons. Read without inserting.
++[[nodiscard]] inline bool Enabled(u64 title_id, std::string_view name) {
++    const auto& addons = Settings::values.disabled_addons;
++    const auto it = addons.find(title_id);
++    if (it == addons.end()) {
++        return false;
++    }
++    return std::ranges::find(it->second, Key(name)) != it->second.end();
++}
++
++/// The names of `title_id`'s performance options (empty: the game has none).
++[[nodiscard]] inline std::vector<std::string> Names(u64 title_id) {
++    std::vector<std::string> names;
++    for (const Option& option : kOptions) {
++        if (option.title_id == title_id) {
++            names.emplace_back(option.name);
++        }
++    }
++    return names;
++}
++
++/// Checks or unchecks all of `title_id`'s performance options (the launch question's answer).
++inline void SetAll(u64 title_id, bool on) {
++    auto& stored = Settings::values.disabled_addons[title_id];
++    for (const Option& option : kOptions) {
++        if (option.title_id != title_id) {
++            continue;
++        }
++        const std::string key = Key(option.name);
++        std::erase(stored, key);
++        if (on) {
++            stored.push_back(key);
++        }
++    }
++}
++
++/// At game start: sets the switch of each of this game's checked options and clears the ones an
++/// earlier game set. Switches that were already set when Eden first started a game are left as
++/// they are. GPU Thread Pinning is read once per Eden start.
++inline void Apply(u64 title_id) {
++    static std::mutex mutex;
++    std::scoped_lock lock{mutex};
++    static const std::array<bool, kOptions.size()> preset = [] {
++        std::array<bool, kOptions.size()> result{};
++        for (size_t i = 0; i < kOptions.size(); ++i) {
++            result[i] = std::getenv(kOptions[i].switch_name) != nullptr;
++        }
++        return result;
++    }();
++    for (size_t i = 0; i < kOptions.size(); ++i) {
++        const Option& option = kOptions[i];
++        if (preset[i]) {
++            if (option.title_id == title_id && Enabled(title_id, option.name)) {
++                LOG_INFO(Core, "NX2 performance option \"{}\": {} is already set, kept",
++                         option.name, option.switch_name);
++            }
++            continue;
++        }
++#ifndef _WIN32
++        if (option.title_id == title_id && Enabled(title_id, option.name)) {
++            setenv(option.switch_name, option.value, 1);
++            LOG_INFO(Core, "NX2 performance option \"{}\": {}={}", option.name,
++                     option.switch_name, option.value);
++        } else {
++            unsetenv(option.switch_name);
++        }
++#endif
++    }
++}
++
++} // namespace Nx2PerfAddons

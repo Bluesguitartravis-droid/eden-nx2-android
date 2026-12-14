@@ -799,6 +799,26 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-payload-sync.patch"
 
+      - name: Handle programs read NaN tests and float constant buffer words; the bindless fallback warning names the shader
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-handle-nan.patch"
+
+      - name: Per-game performance options in Add-Ons, asked once the first time the game starts
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-perf-addons.patch"
+
+      - name: Handle programs do float index math and take any per-invocation table index (EDEN_NX2_HANDLE_ANY_INDEX, on unless 0)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-handle-any-index.patch"
+
+      - name: Acquire answers without a drain can each be turned into drains (EDEN_NX2_ACQUIRE_FAST_OFF, live) and are counted
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-acquire-fast.patch"
+
+      - name: Update option for experimental preview builds (lichii-test-N releases); each update check is logged
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-update-previews.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

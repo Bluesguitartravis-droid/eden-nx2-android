@@ -1,0 +1,146 @@
+diff --git a/src/shader_recompiler/ir_opt/texture_pass.cpp b/src/shader_recompiler/ir_opt/texture_pass.cpp
+index bfcb64e7c0..aaee7a64b4 100644
+--- a/src/shader_recompiler/ir_opt/texture_pass.cpp
++++ b/src/shader_recompiler/ir_opt/texture_pass.cpp
+@@ -11,6 +11,7 @@
+ #include <string>
+ #include <vector>
+ #include <bit>
++#include <cstdlib>
+ #include <optional>
+ #include "common/container/unordered_map.h"
+ #include <tuple>
+@@ -687,6 +688,31 @@ thread_local int g_handle_scaled{};
+ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget,
+                      const IR::Block* block);
+ 
++// NX2 (EDEN_NX2_HANDLE_ANY_INDEX, read once; on unless 0): whether a value no program can compute
++// may be the index word: a 32-bit integer inside the address of the table read the handle comes
++// from, scaled to a byte offset (a light or material index converted from a float, say), while
++// no other index word was taken. Ocarina's shader 8007edbf6b4e0ee6 reads its 6 handles so.
++bool Nx2AnyIndexWord(const IR::Value& value) {
++    static const bool enabled{[] {
++        const char* const env{std::getenv("EDEN_NX2_HANDLE_ANY_INDEX")};
++        return env == nullptr || env[0] != '0';
++    }()};
++    if (!enabled || !g_handle_index_allowed || g_handle_load_depth == 0 || g_handle_scaled == 0 ||
++        value.IsImmediate() || value.Type() != IR::Type::U32) {
++        return false;
++    }
++    const IR::Inst* const inst{value.InstRecursive()};
++    if (!g_handle_index.IsEmpty() && g_handle_index.InstRecursive() != inst) {
++        return false;
++    }
++    static std::atomic<int> logged{};
++    if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
++        LOG_INFO(Shader, "NX2 handle table indexed by {} (shader {:016x})", inst->GetOpcode(),
++                 g_nx2_translating_hash);
++    }
++    return true;
++}
++
+ bool BuildHandleProgram(const IR::Value& value, std::vector<u32>& code, int& budget,
+                         const IR::Block* block) {
+     using Op = HandleOp;
+@@ -725,6 +751,19 @@ bool BuildHandleProgram(const IR::Value& value, std::vector<u32>& code, int& bud
+         const IR::Value index_before{g_handle_index};
+         result = BuildHandleNode(value, code, budget, block);
+         g_handle_slots.erase(inst);
++        if (!result && Nx2AnyIndexWord(value)) {
++            // NX2: a per-invocation value (not only a word read) scaled into the table's
++            // address is the index word; the draw computes the entries for indices 0..63.
++            g_handle_slots.erase(inst);
++            code.resize(start);
++            std::erase_if(g_handle_slots, [first_slot](const auto& entry) {
++                return entry.second != ~0U && entry.second >= first_slot;
++            });
++            g_handle_slot_count = first_slot;
++            g_handle_index = IR::Value{const_cast<IR::Inst*>(inst)};
++            code.push_back(static_cast<u32>(Op::Index));
++            result = true;
++        }
+         if (!result) {
+             // The Tee of every value the dropped code kept goes with it: a later use of one of
+             // them (another Phi input) must build it again, not load a slot nothing wrote. So
+@@ -755,7 +794,9 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
+     const auto emit = [&](Op op) { code.push_back(static_cast<u32>(op)); };
+     if (value.IsImmediate()) {
+         emit(Op::Immediate);
+-        code.push_back(value.Type() == IR::Type::U1 ? (value.U1() ? 1U : 0U) : value.U32());
++        code.push_back(value.Type() == IR::Type::U1    ? (value.U1() ? 1U : 0U)
++                       : value.Type() == IR::Type::F32 ? std::bit_cast<u32>(value.F32())
++                                                       : value.U32());
+         return true;
+     }
+     const IR::Inst* const inst{value.InstRecursive()};
+@@ -968,6 +1009,18 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
+     case IR::Opcode::BitCastU32F32:
+     case IR::Opcode::BitCastF32U32:
+         return build(0);
++    // NX2: float index math on per-draw words.
++    case IR::Opcode::ConvertS32F32: return unary(Op::F2IS);
++    case IR::Opcode::ConvertU32F32: return unary(Op::F2IU);
++    case IR::Opcode::FPAdd32: return binary(Op::FAdd);
++    case IR::Opcode::FPMul32: return binary(Op::FMul);
++    case IR::Opcode::FPFloor32: return unary(Op::FFloor);
++    case IR::Opcode::FPFma32:
++        if (!build(0) || !build(1)) return false;
++        emit(Op::FMul);
++        if (!build(2)) return false;
++        emit(Op::FAdd);
++        return true;
+     case IR::Opcode::FPIsNan32:
+         // NX2: a NaN has every exponent bit set and a mantissa that isn't zero.
+         if (!build(0)) return false;
+diff --git a/src/shader_recompiler/shader_info.h b/src/shader_recompiler/shader_info.h
+index 702bd7185b..366d73eda7 100644
+--- a/src/shader_recompiler/shader_info.h
++++ b/src/shader_recompiler/shader_info.h
+@@ -6,6 +6,8 @@
+ #pragma once
+ 
+ #include <array>
++#include <cmath>
++#include <bit>
+ #include <optional>
+ #include <span>
+ #include <vector>
+@@ -442,6 +444,11 @@ enum class HandleOp : u32 {
+     Tee,    ///< slot: keeps the top value in the slot (shared subexpressions)
+     Load,   ///< slot: the value kept there
+     Index,  ///< the element of the descriptor array being computed (see TextureDescriptor)
++    // NX2: float words (their bits), as a handle's index math converts them.
++    F2IS,   ///< float to signed integer, truncated and saturated (NaN: 0)
++    F2IU,   ///< float to unsigned integer, truncated and saturated (NaN, negative: 0)
++    FAdd, FMul,
++    FFloor,
+ };
+ 
+ /// Runs a handle program; read_cbuf(index, offset) and read_storage(binding, offset) return the
+@@ -479,6 +486,26 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
+             push(read_storage(binding, pop()));
+             continue;
+         }
++        if (op == HandleOp::F2IS || op == HandleOp::F2IU || op == HandleOp::FFloor) {
++            const float f = std::bit_cast<float>(pop());
++            if (op == HandleOp::FFloor) {
++                push(std::bit_cast<u32>(std::floor(f)));
++            } else if (f != f) {
++                push(0);
++            } else if (op == HandleOp::F2IS) {
++                push(static_cast<u32>(f >= 2147483647.0f    ? 2147483647
++                                      : f <= -2147483648.0f ? -2147483647 - 1
++                                                            : static_cast<s32>(f)));
++            } else {
++                push(f >= 4294967295.0f ? 0xffffffffU : f <= 0.0f ? 0U : static_cast<u32>(f));
++            }
++            continue;
++        }
++        if (op == HandleOp::FAdd || op == HandleOp::FMul) {
++            const float b = std::bit_cast<float>(pop()), a = std::bit_cast<float>(pop());
++            push(std::bit_cast<u32>(op == HandleOp::FAdd ? a + b : a * b));
++            continue;
++        }
+         if (op == HandleOp::Neg || op == HandleOp::Not || op == HandleOp::LNot) {
+             const u32 a = pop();
+             push(op == HandleOp::Neg ? 0U - a : op == HandleOp::Not ? ~a : (a == 0 ? 1U : 0U));

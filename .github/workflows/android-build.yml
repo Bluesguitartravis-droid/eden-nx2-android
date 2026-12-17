@@ -819,6 +819,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-update-previews.patch"
 
+      - name: UTF-8/UTF-16 conversions replace bad characters instead of throwing (Pokemon Pokopia crashed the game list)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-utf8-no-throw.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

@@ -823,6 +823,10 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-utf8-no-throw.patch"
 
+      - name: Switch 2 performance toggle (setting, global and per game; GPU thread pinning for Switch 2 games)
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-switch2-performance-toggle.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

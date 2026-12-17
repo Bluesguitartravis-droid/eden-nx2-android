@@ -1,0 +1,227 @@
+diff --git a/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/BooleanSetting.kt b/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/BooleanSetting.kt
+index 2061d397..c26b039f 100644
+--- a/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/BooleanSetting.kt
++++ b/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/BooleanSetting.kt
+@@ -23,6 +23,7 @@ enum class BooleanSetting(override val key: String) : AbstractBooleanSetting {
+     USE_AUTO_STUB("use_auto_stub"),
+     RENDERER_USE_DISK_SHADER_CACHE("use_disk_shader_cache"),
+     RENDERER_BUILD_ALL_CACHED_SHADERS("build_all_cached_shaders"), // NX2 precache setting
++    SWITCH2_PERFORMANCE_TOGGLE("switch2_performance_toggle"), // NX2 Switch 2 performance toggle
+     RENDERER_FORCE_MAX_CLOCK("force_max_clock"),
+     RENDERER_ASYNCHRONOUS_GPU_EMULATION("use_asynchronous_gpu_emulation"),
+     RENDERER_ASYNCHRONOUS_SHADERS("use_asynchronous_shaders"),
+diff --git a/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/view/SettingsItem.kt b/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/view/SettingsItem.kt
+index 3da314f3..d146abcc 100644
+--- a/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/view/SettingsItem.kt
++++ b/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/model/view/SettingsItem.kt
+@@ -764,6 +764,14 @@ abstract class SettingsItem(
+                     descriptionId = R.string.nx2_build_all_cached_shaders_description
+                 )
+             )
++            // NX2 Switch 2 performance toggle
++            put(
++                SwitchSetting(
++                    BooleanSetting.SWITCH2_PERFORMANCE_TOGGLE,
++                    titleId = R.string.nx2_switch2_performance_toggle,
++                    descriptionId = R.string.nx2_switch2_performance_toggle_description
++                )
++            )
+             put(
+                 SwitchSetting(
+                     BooleanSetting.RENDERER_FORCE_MAX_CLOCK,
+diff --git a/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/ui/SettingsFragmentPresenter.kt b/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/ui/SettingsFragmentPresenter.kt
+index c4071e66..b0efcaba 100644
+--- a/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/ui/SettingsFragmentPresenter.kt
++++ b/src/android/app/src/main/java/io/github/zortos293/lichii/features/settings/ui/SettingsFragmentPresenter.kt
+@@ -550,6 +550,7 @@ class SettingsFragmentPresenter(
+             add(BooleanSetting.RENDERER_USE_DISK_SHADER_CACHE.key)
+             add(IntSetting.RENDERER_PRECACHE_SHADERS.key) // NX2 precache setting
+             add(BooleanSetting.RENDERER_BUILD_ALL_CACHED_SHADERS.key)
++            add(BooleanSetting.SWITCH2_PERFORMANCE_TOGGLE.key) // NX2 Switch 2 performance toggle
+             add(BooleanSetting.RENDERER_FORCE_MAX_CLOCK.key)
+             add(BooleanSetting.RENDERER_REACTIVE_FLUSHING.key)
+             add(BooleanSetting.ENABLE_BUFFER_HISTORY.key)
+diff --git a/src/android/app/src/main/res/values/strings.xml b/src/android/app/src/main/res/values/strings.xml
+index 436e03d4..6f1a35cb 100644
+--- a/src/android/app/src/main/res/values/strings.xml
++++ b/src/android/app/src/main/res/values/strings.xml
+@@ -1903,6 +1903,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+     <string name="nx2_precache_off">Off</string>
+     <string name="nx2_precache_on">On</string>
+     <string name="nx2_build_all_cached_shaders">Build all cached shaders</string>
++    <string name="nx2_switch2_performance_toggle">Switch 2 performance toggle</string>
++    <string name="nx2_switch2_performance_toggle_description">Speed-ups for Switch 2 games: the emulated GPU\'s two threads each get a fast CPU core. About 14% faster in Pokémon Pokopia and 15% in Ocarina of Time on the AYN Odin 3; the device runs a little warmer. Takes effect at the next game start.</string>
+     <string name="nx2_build_all_cached_shaders_description">Builds every shader earlier sessions recorded while the game loads, not only those the last sessions used. Longer loading and more memory, fewer stutters in places seen before. Works for any game.</string>
+     <string name="nx2_flight_recovered">Share last interrupted report</string>
+     <string name="nx2_flight_report">Save NX2 diagnostic report</string>
+diff --git a/src/common/settings.h b/src/common/settings.h
+index 52ee8754..a37d830e 100644
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -842,6 +842,11 @@ struct Values {
+     SwitchableSetting<bool> pin_gpu_threads{linkage, true, "pin_gpu_threads",
+                                             Category::RendererHacks};
+ 
++    // Eden NX2 Android: the speed-ups that help Switch 2 games in general (today GPU thread
++    // pinning, Common::PinCurrentThread). On by default; per game too.
++    SwitchableSetting<bool> switch2_performance_toggle{linkage, true, "switch2_performance_toggle",
++                                                       Category::RendererHacks};
++
+     SwitchableSetting<ExtendedDynamicState> dyna_state{linkage,
+ #if defined(__ANDROID__)
+                                            ExtendedDynamicState::Disabled,
+diff --git a/src/common/thread.cpp b/src/common/thread.cpp
+index a0fad813..f8e954c5 100644
+--- a/src/common/thread.cpp
++++ b/src/common/thread.cpp
+@@ -20,6 +20,7 @@
+ #include "common/event_wait.h"
+ #include "common/logging.h"
+ #include "common/assert.h"
++#include "common/settings.h"
+ #include "common/thread.h"
+ #ifdef __APPLE__
+ #include <mach/mach.h>
+@@ -749,6 +750,8 @@ namespace {
+ std::atomic<s32> g_nx2_pin_front{-1};
+ std::atomic<s32> g_nx2_pin_back{-1};
+ std::atomic<u32> g_nx2_repins{0};
++// Whether this game's split GPU threads were pinned (Nx2NoteCpu counts and re-pins only then).
++std::atomic<bool> g_nx2_pin_active{false};
+ #if defined(__ANDROID__)
+ std::mutex g_nx2_guest_tids_mutex;
+ std::vector<pid_t> g_nx2_guest_tids;
+@@ -806,19 +809,37 @@ void PinCurrentThread(PinnedRole role) {
+         SetCurrentThreadAffinity(cpus);
+     }
+ #elif defined(__ANDROID__)
+-    // NX2 (scripts/apply-nx2-gpu-pin.py): EDEN_NX2_GPU_PIN, read once.
++    // NX2 (scripts/apply-nx2-gpu-pin.py): EDEN_NX2_GPU_PIN, or the Switch 2 performance toggle.
++    // Decided at each game's thread starts: EDEN_NX2_GPU_PIN forces it (a CPU pair, 1, or 0 for
++    // off); without it, Switch 2 games are pinned while the toggle (global or the game's own
++    // setting) is on.
+     struct Nx2Pin {
+         s32 front{-1};
+         s32 back{-1};
+         bool guest{};
+         cpu_set_t others{};
+     };
+-    static const Nx2Pin pin = [] {
+-        Nx2Pin result;
+-        const char* const value{std::getenv("EDEN_NX2_GPU_PIN")};
+-        if (value == nullptr || value[0] == '\0' || (value[0] == '0' && value[1] == '\0')) {
+-            return result;
++    const char* const nx2_env{std::getenv("EDEN_NX2_GPU_PIN")};
++    const bool nx2_forced{nx2_env != nullptr && nx2_env[0] != '\0'};
++    const bool nx2_want{nx2_forced ? !(nx2_env[0] == '0' && nx2_env[1] == '\0')
++                                   : Settings::values.switch2_performance_toggle.GetValue() &&
++                                         Settings::CurrentProgramIsSwitch2()};
++    if (!nx2_want) {
++        if (role == PinnedRole::GpuFront) {
++            g_nx2_pin_active.store(false, std::memory_order_relaxed);
++            g_nx2_pin_front.store(-1, std::memory_order_relaxed);
++            g_nx2_pin_back.store(-1, std::memory_order_relaxed);
++            static std::atomic<bool> logged_off{false};
++            if (!logged_off.exchange(true, std::memory_order_relaxed)) {
++                LOG_INFO(Common, "NX2 GPU pin: off for this game ({})",
++                         nx2_forced ? "EDEN_NX2_GPU_PIN=0"
++                                    : "not a Switch 2 game or the performance toggle is off");
++            }
+         }
++        return;
++    }
++    const auto plan_pin = [](const char* value) {
++        Nx2Pin result;
+         cpu_set_t allowed;
+         CPU_ZERO(&allowed);
+         if (sched_getaffinity(getpid(), sizeof(allowed), &allowed) != 0) {
+@@ -870,8 +891,6 @@ void PinCurrentThread(PinnedRole role) {
+         }
+         result.front = front;
+         result.back = back;
+-        g_nx2_pin_front.store(front, std::memory_order_relaxed);
+-        g_nx2_pin_back.store(back, std::memory_order_relaxed);
+         result.others = allowed;
+         CPU_CLR(front, &result.others);
+         CPU_CLR(back, &result.others);
+@@ -879,10 +898,22 @@ void PinCurrentThread(PinnedRole role) {
+         LOG_INFO(Common, "NX2 GPU pin: front on CPU {}, back on CPU {}, guest cores {}", front,
+                  back, result.guest ? "on the others" : "left free");
+         return result;
+-    }();
++    };
++    // The two plans are worked out once each: the fastest two CPUs, and EDEN_NX2_GPU_PIN's pair.
++    static const Nx2Pin auto_pin = plan_pin("1");
++    static const Nx2Pin env_pin = nx2_forced && std::strcmp(nx2_env, "1") != 0
++                                      ? plan_pin(nx2_env)
++                                      : Nx2Pin{};
++    const Nx2Pin& pin =
++        nx2_forced && std::strcmp(nx2_env, "1") != 0 ? env_pin : auto_pin;
+     if (pin.front < 0) {
+         return;
+     }
++    if (role == PinnedRole::GpuFront || role == PinnedRole::GpuBack) {
++        g_nx2_pin_front.store(pin.front, std::memory_order_relaxed);
++        g_nx2_pin_back.store(pin.back, std::memory_order_relaxed);
++        g_nx2_pin_active.store(true, std::memory_order_relaxed);
++    }
+     cpu_set_t set;
+     CPU_ZERO(&set);
+     if (role == PinnedRole::GpuFront) {
+@@ -914,9 +945,8 @@ void PinCurrentThread(PinnedRole role) {
+ 
+ void Nx2NoteCpu(PinnedRole role) {
+ #if defined(__ANDROID__)
+-    // NX2 (scripts/apply-nx2-gpu-pin.py): where the split's threads run, with EDEN_NX2_GPU_PIN set.
+-    static const bool enabled{std::getenv("EDEN_NX2_GPU_PIN") != nullptr};
+-    if (!enabled) {
++    // NX2 (scripts/apply-nx2-gpu-pin.py): where the split's threads run, while they are pinned.
++    if (!g_nx2_pin_active.load(std::memory_order_relaxed)) {
+         return;
+     }
+     constexpr size_t Cpus{16};
+diff --git a/src/core/file_sys/patch_manager.cpp b/src/core/file_sys/patch_manager.cpp
+index 2a640661..c540c81b 100644
+--- a/src/core/file_sys/patch_manager.cpp
++++ b/src/core/file_sys/patch_manager.cpp
+@@ -929,14 +929,6 @@ constexpr std::array BUILTIN_PATCHES{
+                        "result on the others. About 24% faster in Kokiri Forest on the AYN Odin "
+                        "3. Restart the game to apply.",
+     },
+-    BuiltinPatch{
+-        .name = Nx2PerfAddons::kThreadPinning,
+-        .title_id = Nx2PerfAddons::kOcarina,
+-        .off_by_default = true,
+-        .description = "Gives the emulated GPU's two threads a fast CPU core each (Android). "
+-                       "About 15% faster; the phone may run a little warmer. Restart Eden to "
+-                       "apply.",
+-    },
+     BuiltinPatch{
+         .name = Nx2PerfAddons::kAcquireTrust,
+         .title_id = Nx2PerfAddons::kOcarina,
+diff --git a/src/video_core/nx2_perf_addons.h b/src/video_core/nx2_perf_addons.h
+index a954389f..9251c882 100644
+--- a/src/video_core/nx2_perf_addons.h
++++ b/src/video_core/nx2_perf_addons.h
+@@ -35,9 +35,10 @@ inline constexpr std::string_view kThreadPinning = "Performance: GPU Thread Pinn
+ inline constexpr std::string_view kAcquireTrust = "Performance: Acquire Trust (built-in)";
+ inline constexpr std::string_view kEarlyUploads = "Performance: Early Uploads (built-in)";
+ 
+-inline constexpr std::array<Option, 4> kOptions{{
++// GPU Thread Pinning left the list (build 388): the Switch 2 performance toggle
++// (Settings::values.switch2_performance_toggle) pins every Switch 2 game, Ocarina included.
++inline constexpr std::array<Option, 3> kOptions{{
+     {kOcarina, kOcclusionReuse, "EDEN_NX2_ZPASS_REUSE", "8"},
+-    {kOcarina, kThreadPinning, "EDEN_NX2_GPU_PIN", "1"},
+     {kOcarina, kAcquireTrust, "EDEN_NX2_ACQUIRE_TRUST", "1"},
+     {kOcarina, kEarlyUploads, "EDEN_NX2_UPLOAD_AFTER_PRIOR", "1"},
+ }};
+@@ -85,7 +86,7 @@ inline void SetAll(u64 title_id, bool on) {
+ 
+ /// At game start: sets the switch of each of this game's checked options and clears the ones an
+ /// earlier game set. Switches that were already set when Eden first started a game are left as
+-/// they are. GPU Thread Pinning is read once per Eden start.
++/// they are.
+ inline void Apply(u64 title_id) {
+     static std::mutex mutex;
+     std::scoped_lock lock{mutex};

@@ -827,6 +827,18 @@ jobs:
         shell: bash
         run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-switch2-performance-toggle.patch"
 
+      - name: "NUP metadata numbered from zero is read right (Pokemon Pokopia's title, developer and icon)"
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-nup-zero-based-metadata.patch"
+
+      - name: "Masked colour clears leave depth alone and hit their own target; vertex strides recorded again (upstream)"
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-clears-and-strides.patch"
+
+      - name: "Ocarina of Time's lighting-blocks fix on by default, for Ocarina only"
+        shell: bash
+        run: git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/nx2-ocarina-lighting-default.patch"
+
       - name: Detect Android build requirements
         id: android_req
         shell: bash

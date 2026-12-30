@@ -1,0 +1,51 @@
+diff --git a/src/video_core/nx2_delay_op_fences.h b/src/video_core/nx2_delay_op_fences.h
+index 915eec9c9..ce36673a5 100644
+--- a/src/video_core/nx2_delay_op_fences.h
++++ b/src/video_core/nx2_delay_op_fences.h
+@@ -10,6 +10,7 @@
+ 
+ #include "common/common_types.h"
+ #include "common/logging.h"
++#include "common/settings.h"
+ #include "video_core/nx2_live_switch.h"
+ 
+ namespace VideoCommon {
+@@ -24,6 +25,14 @@ inline std::atomic<s64> g_nx2_fences_queued{0};
+ inline std::atomic<s64> g_nx2_ops_queued{0};
+ inline std::atomic<s64> g_nx2_ops_uncommitted{0};
+ 
++/// Ocarina of Time (Switch 2). Its lighting reads GPU results the split's acquire fast path let it
++/// reach too early (square blocks while the camera swings), so for it alone acquires drain the
++/// back (bit 128 below) and payload releases are ordered (Nx2OrderedReleases 2) unless the switch
++/// is set.
++inline bool Nx2OcarinaLightingFix() {
++    return Settings::GetCurrentProgramID() == 0x0400486024DEC000ULL;
++}
++
+ /// EDEN_NX2_DELAY_OP_FENCES: 1 waiting report writes, 2 texture downloads, 4 query flushes,
+ /// 8 syncpoints behind those in flight, 16 buffer downloads; 32 the split's front treats fence
+ /// writes as delayed (GpuSplit::FenceLanding); 64 other fences than syncpoints are delayed too;
+@@ -36,7 +45,8 @@ inline u32 Nx2DelayOpFences() {
+                         .count();
+     if (checked.exchange(now, std::memory_order_relaxed) != now) {
+         const std::string value = Nx2LiveSwitch("EDEN_NX2_DELAY_OP_FENCES");
+-        mask.store(static_cast<u32>(std::strtoul(value.c_str(), nullptr, 10)) & 255,
++        mask.store(value.empty() ? (Nx2OcarinaLightingFix() ? 128U : 0U)
++                                 : static_cast<u32>(std::strtoul(value.c_str(), nullptr, 10)) & 255,
+                    std::memory_order_relaxed);
+     }
+     return mask.load(std::memory_order_relaxed);
+diff --git a/src/video_core/nx2_ordered_releases.h b/src/video_core/nx2_ordered_releases.h
+index 1c85b82c0..7ffbc392d 100644
+--- a/src/video_core/nx2_ordered_releases.h
++++ b/src/video_core/nx2_ordered_releases.h
+@@ -22,7 +22,8 @@ inline u32 Nx2OrderedReleases() {
+                         .count();
+     if (checked.exchange(now, std::memory_order_relaxed) != now) {
+         const std::string value = Nx2LiveSwitch("EDEN_NX2_ORDERED_RELEASES");
+-        mode.store(static_cast<u32>(std::strtoul(value.c_str(), nullptr, 10)),
++        mode.store(value.empty() ? (Nx2OcarinaLightingFix() ? 2U : 0U)
++                                 : static_cast<u32>(std::strtoul(value.c_str(), nullptr, 10)),
+                    std::memory_order_relaxed);
+     }
+     return mode.load(std::memory_order_relaxed);

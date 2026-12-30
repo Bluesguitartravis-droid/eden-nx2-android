@@ -1,0 +1,293 @@
+diff --git a/src/video_core/host_shaders/vulkan_color_clear.frag b/src/video_core/host_shaders/vulkan_color_clear.frag
+index 04f903293..17e6461f7 100644
+--- a/src/video_core/host_shaders/vulkan_color_clear.frag
++++ b/src/video_core/host_shaders/vulkan_color_clear.frag
+@@ -6,8 +6,10 @@ layout (push_constant) uniform PushConstants {
+     vec4 clear_color;
+ };
+ 
+-layout(location = 0) out vec4 color;
++layout(location = 0) out vec4 color[8];
+ 
+ void main() {
+-    color = clear_color;
++    for (int i = 0; i < 8; ++i) {
++        color[i] = clear_color;
++    }
+ }
+diff --git a/src/video_core/renderer_vulkan/blit_image.cpp b/src/video_core/renderer_vulkan/blit_image.cpp
+index 26201ac20..f2bd01fed 100644
+--- a/src/video_core/renderer_vulkan/blit_image.cpp
++++ b/src/video_core/renderer_vulkan/blit_image.cpp
+@@ -318,6 +318,21 @@ constexpr VkPipelineDepthStencilStateCreateInfo PIPELINE_DEPTH_STENCIL_STATE_CRE
+     .maxDepthBounds = 0.0f,
+ };
+ 
++constexpr VkPipelineDepthStencilStateCreateInfo PIPELINE_NO_DEPTH_STENCIL_STATE_CREATE_INFO{
++    .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
++    .pNext = nullptr,
++    .flags = 0,
++    .depthTestEnable = VK_FALSE,
++    .depthWriteEnable = VK_FALSE,
++    .depthCompareOp = VK_COMPARE_OP_ALWAYS,
++    .depthBoundsTestEnable = VK_FALSE,
++    .stencilTestEnable = VK_FALSE,
++    .front = VkStencilOpState{},
++    .back = VkStencilOpState{},
++    .minDepthBounds = 0.0f,
++    .maxDepthBounds = 0.0f,
++};
++
+ constexpr VkPipelineDepthStencilStateCreateInfo PIPELINE_DEPTH_ONLY_STATE_CREATE_INFO{
+     .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+     .pNext = nullptr,
+@@ -595,6 +610,18 @@ void RecordShaderReadBarrier(Scheduler& scheduler, const ImageView& image_view)
+     });
+ }
+ 
++// The subpass lists colour attachments by guest slot, up to the last bound one.
++[[nodiscard]] u32 NumColorSlots(const Framebuffer* framebuffer) {
++    const auto& formats = framebuffer->RenderPassKeyBase().color_formats;
++    u32 num_slots = 0;
++    for (u32 slot = 0; slot < formats.size(); ++slot) {
++        if (formats[slot] != VideoCore::Surface::PixelFormat::Invalid) {
++            num_slots = slot + 1;
++        }
++    }
++    return num_slots;
++}
++
+ [[nodiscard]] VkSampleCountFlagBits SampleCountFlag(u32 num_samples) {
+     switch (num_samples) {
+     case 2:
+@@ -1070,12 +1097,14 @@ void BlitImageHelper::ConvertS8D24ToABGR8(const Framebuffer* dst_framebuffer,
+     ConvertDepthStencil(*convert_s8d24_to_abgr8_pipeline, dst_framebuffer, src_image_view);
+ }
+ 
+-void BlitImageHelper::ClearColor(const Framebuffer* dst_framebuffer, u8 color_mask,
+-                                 const std::array<f32, 4>& clear_color,
++void BlitImageHelper::ClearColor(const Framebuffer* dst_framebuffer, u32 color_slot,
++                                 u8 color_mask, const std::array<f32, 4>& clear_color,
+                                  const Region2D& dst_region) {
+-    const BlitImagePipelineKey key{
++    const ClearColorPipelineKey key{
+         .renderpass = dst_framebuffer->RenderPass(),
+-        .operation = Tegra::Engines::Fermi2D::Operation::BlendPremult,
++        .color_slot = color_slot,
++        .num_slots = NumColorSlots(dst_framebuffer),
++        .samples = dst_framebuffer->Samples(),
+     };
+     const VkPipeline pipeline = FindOrEmplaceClearColorPipeline(key);
+     const VkPipelineLayout layout = *clear_color_pipeline_layout;
+@@ -1103,6 +1132,7 @@ void BlitImageHelper::ClearDepthStencil(const Framebuffer* dst_framebuffer, bool
+         .stencil_mask = stencil_mask,
+         .stencil_compare_mask = stencil_compare_mask,
+         .stencil_ref = stencil_ref,
++        .samples = dst_framebuffer->Samples(),
+     };
+     const VkPipeline pipeline = FindOrEmplaceClearStencilPipeline(key);
+     const VkPipelineLayout layout = *clear_color_pipeline_layout;
+@@ -1622,14 +1652,16 @@ VkPipeline BlitImageHelper::FindOrEmplaceDepthStencilPipeline(const BlitImagePip
+     return *blit_depth_stencil_pipelines.back();
+ }
+ 
+-VkPipeline BlitImageHelper::FindOrEmplaceClearColorPipeline(const BlitImagePipelineKey& key) {
++VkPipeline BlitImageHelper::FindOrEmplaceClearColorPipeline(const ClearColorPipelineKey& key) {
+     const auto it = std::ranges::find(clear_color_keys, key);
+     if (it != clear_color_keys.end()) {
+         return *clear_color_pipelines[std::distance(clear_color_keys.begin(), it)];
+     }
+     clear_color_keys.push_back(key);
+     const std::array stages = MakeStages(*clear_color_vert, *clear_color_frag);
+-    const VkPipelineColorBlendAttachmentState color_blend_attachment_state{
++    std::array<VkPipelineColorBlendAttachmentState, VideoCommon::NUM_RT>
++        color_blend_attachment_states{};
++    color_blend_attachment_states[key.color_slot] = {
+         .blendEnable = VK_TRUE,
+         .srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR,
+         .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
+@@ -1646,10 +1678,21 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearColorPipeline(const BlitImagePipel
+         .flags = 0,
+         .logicOpEnable = VK_FALSE,
+         .logicOp = VK_LOGIC_OP_CLEAR,
+-        .attachmentCount = 1,
+-        .pAttachments = &color_blend_attachment_state,
++        .attachmentCount = key.num_slots,
++        .pAttachments = color_blend_attachment_states.data(),
+         .blendConstants = {0.0f, 0.0f, 0.0f, 0.0f},
+     };
++    const VkPipelineMultisampleStateCreateInfo multisample_ci{
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
++        .pNext = nullptr,
++        .flags = 0,
++        .rasterizationSamples = key.samples,
++        .sampleShadingEnable = VK_FALSE,
++        .minSampleShading = 0.0f,
++        .pSampleMask = nullptr,
++        .alphaToCoverageEnable = VK_FALSE,
++        .alphaToOneEnable = VK_FALSE,
++    };
+     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
+     clear_color_pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+@@ -1662,8 +1705,8 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearColorPipeline(const BlitImagePipel
+         .pTessellationState = nullptr,
+         .pViewportState = &PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .pRasterizationState = &PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+-        .pMultisampleState = &PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+-        .pDepthStencilState = &PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
++        .pMultisampleState = &multisample_ci,
++        .pDepthStencilState = &PIPELINE_NO_DEPTH_STENCIL_STATE_CREATE_INFO,
+         .pColorBlendState = &color_blend_state_generic_create_info,
+         .pDynamicState = &PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+         .layout = *clear_color_pipeline_layout,
+@@ -1706,6 +1749,17 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearStencilPipeline(
+         .minDepthBounds = 0.0f,
+         .maxDepthBounds = 0.0f,
+     };
++    const VkPipelineMultisampleStateCreateInfo multisample_ci{
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
++        .pNext = nullptr,
++        .flags = 0,
++        .rasterizationSamples = key.samples,
++        .sampleShadingEnable = VK_FALSE,
++        .minSampleShading = 0.0f,
++        .pSampleMask = nullptr,
++        .alphaToCoverageEnable = VK_FALSE,
++        .alphaToOneEnable = VK_FALSE,
++    };
+     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
+     clear_stencil_pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+@@ -1718,7 +1772,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearStencilPipeline(
+         .pTessellationState = nullptr,
+         .pViewportState = &PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .pRasterizationState = &PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+-        .pMultisampleState = &PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
++        .pMultisampleState = &multisample_ci,
+         .pDepthStencilState = &depth_stencil_ci,
+         .pColorBlendState = &PIPELINE_COLOR_BLEND_STATE_GENERIC_CREATE_INFO,
+         .pDynamicState = &PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+diff --git a/src/video_core/renderer_vulkan/blit_image.h b/src/video_core/renderer_vulkan/blit_image.h
+index 6916b6293..cafcb1709 100644
+--- a/src/video_core/renderer_vulkan/blit_image.h
++++ b/src/video_core/renderer_vulkan/blit_image.h
+@@ -34,6 +34,15 @@ struct BlitImagePipelineKey {
+     Tegra::Engines::Fermi2D::Operation operation;
+ };
+ 
++struct ClearColorPipelineKey {
++    constexpr auto operator<=>(const ClearColorPipelineKey&) const noexcept = default;
++
++    VkRenderPass renderpass;
++    u32 color_slot;
++    u32 num_slots;
++    VkSampleCountFlagBits samples;
++};
++
+ struct BlitDepthStencilPipelineKey {
+     constexpr auto operator<=>(const BlitDepthStencilPipelineKey&) const noexcept = default;
+ 
+@@ -42,6 +51,7 @@ struct BlitDepthStencilPipelineKey {
+     u8 stencil_mask;
+     u32 stencil_compare_mask;
+     u32 stencil_ref;
++    VkSampleCountFlagBits samples;
+ };
+ 
+ enum class MSAACopyFormatClass : u32 {
+@@ -136,7 +146,7 @@ public:
+ 
+     void ConvertS8D24ToABGR8(const Framebuffer* dst_framebuffer, ImageView& src_image_view);
+ 
+-    void ClearColor(const Framebuffer* dst_framebuffer, u8 color_mask,
++    void ClearColor(const Framebuffer* dst_framebuffer, u32 color_slot, u8 color_mask,
+                     const std::array<f32, 4>& clear_color, const Region2D& dst_region);
+ 
+     void ClearDepthStencil(const Framebuffer* dst_framebuffer, bool depth_clear, f32 clear_depth,
+@@ -194,7 +204,7 @@ private:
+ 
+     [[nodiscard]] VkPipeline FindOrEmplaceDepthStencilPipeline(const BlitImagePipelineKey& key);
+ 
+-    [[nodiscard]] VkPipeline FindOrEmplaceClearColorPipeline(const BlitImagePipelineKey& key);
++    [[nodiscard]] VkPipeline FindOrEmplaceClearColorPipeline(const ClearColorPipelineKey& key);
+     [[nodiscard]] VkPipeline FindOrEmplaceClearStencilPipeline(
+         const BlitDepthStencilPipelineKey& key);
+     [[nodiscard]] VkPipeline FindOrEmplaceMSAACopyPipeline(const MSAACopyPipelineKey& key);
+@@ -283,7 +293,7 @@ private:
+     std::vector<vk::Pipeline> temporal_sharpen_pipelines;
+     std::vector<BlitImagePipelineKey> blit_depth_stencil_keys;
+     std::vector<vk::Pipeline> blit_depth_stencil_pipelines;
+-    std::vector<BlitImagePipelineKey> clear_color_keys;
++    std::vector<ClearColorPipelineKey> clear_color_keys;
+     std::vector<vk::Pipeline> clear_color_pipelines;
+     std::vector<BlitDepthStencilPipelineKey> clear_stencil_keys;
+     std::vector<vk::Pipeline> clear_stencil_pipelines;
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 1980d548b..27bdf3a58 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -3309,7 +3309,8 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
+                 Offset2D{.x = clear_rect.rect.offset.x, .y = clear_rect.rect.offset.y},
+                 Offset2D{.x = clear_rect.rect.offset.x + s32(clear_rect.rect.extent.width),
+                          .y = clear_rect.rect.offset.y + s32(clear_rect.rect.extent.height)}};
+-            blit_image.ClearColor(framebuffer, color_mask, regs.clear_color, dst_region);
++            blit_image.ClearColor(framebuffer, regs.clear_surface.RT, color_mask, regs.clear_color,
++                                  dst_region);
+         }
+     }
+ 
+@@ -7320,7 +7321,20 @@ void RasterizerVulkan::UpdateStencilTestEnable(Tegra::Engines::Maxwell3D::Regs&
+ 
+ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) {
+     auto& dirty{DrawEngine().dirty.flags};
+-    const bool record = dirty[Dirty::VertexInput] || dirty[VideoCommon::Dirty::VertexBuffers];
++    bool record = dirty[Dirty::VertexInput] || dirty[VideoCommon::Dirty::VertexBuffers];
++    if (!record && !device.IsExtExtendedDynamicStateSupported()) {
++        // Without extended dynamic state the vertex buffer binds carry no strides: only the vertex
++        // input gives them to the host. A stride written alone raises only the vertex buffer flags,
++        // which the buffer cache consumed when it bound this draw's buffers (Pokopia's shadow
++        // casters differ only in stride, and were drawn with the stride of the caster before).
++        for (u32 streams = input_stride_streams; streams != 0; streams &= streams - 1) {
++            const u32 stream = static_cast<u32>(std::countr_zero(streams));
++            if (regs.vertex_streams[stream].stride.Value() != input_strides[stream]) {
++                record = true;
++                break;
++            }
++        }
++    }
+     if (!record && !verify_vertex_input) {
+         return;
+     }
+@@ -7365,6 +7379,15 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs)
+     // into the command again (jpkto/Lichii e7581fa9f6): converting every attribute's format and
+     // copying both arrays into the command was ~0.5 ms a frame of Mario Kart World's back.
+     const VideoCommon::VertexInputKey key = VertexInputKeyOf(regs, max_attributes, max_bindings);
++    input_strides = key.strides;
++    input_stride_streams = 0;
++    for (u32 index = 0; index < max_attributes; ++index) {
++        const Maxwell::VertexAttribute attribute{regs.vertex_attrib_format[index]};
++        const u32 binding{attribute.buffer};
++        if (!attribute.constant && binding < max_bindings) {
++            input_stride_streams |= 1U << binding;
++        }
++    }
+     if (RenderVerifyEvery() != 0) {
+         recorded_input_key = key;
+         recorded_input_tick = scheduler.CurrentTick();
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 338fe571b..a111ea864 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -375,6 +375,11 @@ private:
+                           u32 max_bindings, VertexInputState& state);
+     /// Dynamic vertex input states built before, by the registers they were built from.
+     VideoCommon::VertexInputCache<VertexInputState> vertex_input_cache;
++    /// The vertex stream strides the vertex input was last recorded with, and the streams its
++    /// attributes read: without extended dynamic state only the vertex input gives the host the
++    /// strides (UpdateVertexInput).
++    std::array<u32, VideoCommon::VertexInputKey::MaxEntries> input_strides{};
++    u32 input_stride_streams{};
+ 
+     /// Clears a 3D color target whose slices the framebuffer can't reach. Returns true when handled.
+     bool ClearVolumeSlices(const Tegra::Engines::Maxwell3D::Regs& regs,

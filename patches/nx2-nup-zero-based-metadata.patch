@@ -1,0 +1,253 @@
+diff --git a/src/common/string_util.cpp b/src/common/string_util.cpp
+index a9f793b37..1c1032d4d 100644
+--- a/src/common/string_util.cpp
++++ b/src/common/string_util.cpp
+@@ -232,6 +232,16 @@ std::u32string UTF8ToUTF32(std::string_view input) {
+     return DecodeUTF8(input);
+ }
+ 
++bool IsValidUTF8(std::string_view input) {
++    // Bad sequences decode to U+FFFD, so only well formed text comes back as it was.
++    std::string encoded;
++    encoded.reserve(input.size());
++    for (const char32_t code_point : DecodeUTF8(input)) {
++        AppendUTF8(encoded, code_point);
++    }
++    return encoded == input;
++}
++
+ #ifdef _WIN32
+ static std::wstring CPToUTF16(u32 code_page, std::string_view input) {
+     const auto size =
+diff --git a/src/common/string_util.h b/src/common/string_util.h
+index 4358541b1..073592dca 100644
+--- a/src/common/string_util.h
++++ b/src/common/string_util.h
+@@ -64,6 +64,8 @@ bool SplitPath(const std::string& full_path, std::string* _pPath, std::string* _
+ [[nodiscard]] std::string UTF16ToUTF8(std::u16string_view input);
+ [[nodiscard]] std::u16string UTF8ToUTF16(std::string_view input);
+ [[nodiscard]] std::u32string UTF8ToUTF32(std::string_view input);
++/// Whether the text is well formed UTF-8.
++[[nodiscard]] bool IsValidUTF8(std::string_view input);
+ 
+ #ifdef _WIN32
+ [[nodiscard]] std::string UTF16ToUTF8(std::wstring_view input);
+diff --git a/src/core/file_sys/nup_container.cpp b/src/core/file_sys/nup_container.cpp
+index 199454b41..7c2608973 100644
+--- a/src/core/file_sys/nup_container.cpp
++++ b/src/core/file_sys/nup_container.cpp
+@@ -25,6 +25,7 @@
+ #include "common/fs/file.h"
+ #include "common/fs/path_util.h"
+ #include "common/logging.h"
++#include "common/string_util.h"
+ #include "common/swap.h"
+ #include "core/file_sys/common_funcs.h"
+ #include "core/file_sys/content_archive.h"
+@@ -151,11 +152,104 @@ enum MetaType : u16 {
+     MetaDisplayVersion = 0x0004,
+     MetaTitleName = 0x0005,
+     MetaPublisher = 0x0006,
++    MetaBuildId = 0x0007,
+     MetaSourceDump = 0x0008,
+     MetaLocalizedTitles = 0x0009,
+     MetaLocalizedIcons = 0x000A,
+ };
+ 
++bool IsIcon(std::string_view data) {
++    return data.starts_with("\xFF\xD8") || data.starts_with("\x89PNG") ||
++           (data.starts_with("RIFF") && data.size() >= 12 && data.substr(8, 4) == "WEBP");
++}
++
++bool IsNpdm(std::string_view data) {
++    if (data.size() < 0x80 || !data.starts_with("META")) {
++        return false;
++    }
++    u32_le aci_offset;
++    std::memcpy(&aci_offset, data.data() + 0x70, sizeof(aci_offset));
++    return aci_offset <= data.size() - 4 && data.substr(aci_offset, 4) == "ACI0";
++}
++
++bool IsNacp(std::string_view data) {
++    return data.size() == sizeof(RawNACP) && !IsIcon(data) && !IsNpdm(data);
++}
++
++} // namespace
++
++std::string NupContainer::PackageInfo::DisplayVersion() const {
++    if (!display_version.empty()) {
++        return display_version;
++    }
++    constexpr auto offset = offsetof(RawNACP, version_string);
++    constexpr auto size = sizeof(RawNACP::version_string);
++    if (nacp.size() >= offset + size) {
++        auto label = Common::StringFromFixedZeroTerminatedBuffer(
++            reinterpret_cast<const char*>(nacp.data() + offset), size);
++        if (!label.empty()) {
++            return label;
++        }
++    }
++    if (version == 0) {
++        return {};
++    }
++    return fmt::format("{}.{}.{}", version >> 16, (version >> 8) & 0xFF, version & 0xFF);
++}
++
++u16 NupContainer::MetadataTag(u16 stored, std::span<const u8> value, MetadataLayout layout) {
++    if (layout == MetadataLayout::Standard || stored >= MetaLocalizedIcons ||
++        (layout == MetadataLayout::ShiftedWithStandardControl && stored == MetaNacp &&
++         IsNacp({reinterpret_cast<const char*>(value.data()), value.size()}))) {
++        return stored;
++    }
++    return stored + 1;
++}
++
++NupContainer::MetadataLayout NupContainer::DetectMetadataLayout(std::span<const u8> block) {
++    std::array<std::string_view, MetaBuildId + 1> fields{};
++    bool standard_control = false;
++    while (block.size() >= TlvHeaderSize) {
++        TlvHeader header;
++        std::memcpy(&header, block.data(), sizeof(header));
++        block = block.subspan(TlvHeaderSize);
++        if (header.size > block.size()) {
++            return MetadataLayout::Standard;
++        }
++        const std::string_view payload{reinterpret_cast<const char*>(block.data()), header.size};
++        if (header.type < fields.size()) {
++            fields[header.type] = payload;
++        }
++        if (header.type == MetaNacp && IsNacp(payload)) {
++            standard_control = true;
++        }
++        block = block.subspan(header.size);
++    }
++
++    const bool shifted_npdm = fields[0].starts_with("META");
++    const auto source = fields[MetaBuildId];
++    const bool shifted_source = source.size() != 32 && !source.empty() &&
++                                source.find('\0') == std::string_view::npos &&
++                                Common::IsValidUTF8(source);
++    if (IsNacp(fields[MetaNpdm])) {
++        return MetadataLayout::Shifted;
++    }
++    if (standard_control) {
++        if (shifted_npdm && fields[0].size() >= 0x80 && (shifted_source || IsNpdm(fields[0])) &&
++            fields[MetaPublisher].size() == 32 && fields[MetaNpdm].empty() &&
++            !IsIcon(fields[MetaIcon])) {
++            return MetadataLayout::ShiftedWithStandardControl;
++        }
++        return MetadataLayout::Standard;
++    }
++    if (IsIcon(fields[MetaNacp]) != IsIcon(fields[MetaIcon])) {
++        return IsIcon(fields[MetaNacp]) ? MetadataLayout::Shifted : MetadataLayout::Standard;
++    }
++    return shifted_npdm || shifted_source ? MetadataLayout::Shifted : MetadataLayout::Standard;
++}
++
++namespace {
++
+ bool Sha256(const u8* data, std::size_t size, std::array<u8, 0x20>& out) {
+     unsigned int length = 0;
+     EVP_Digest(data, size, out.data(), &length, EVP_sha256(), nullptr);
+@@ -783,6 +877,10 @@ bool NupContainer::ParseMeta(PackageInfo& package) {
+     if (block.size() != package.meta_size) {
+         return false;
+     }
++    const auto layout = DetectMetadataLayout(block);
++    if (layout != MetadataLayout::Standard) {
++        LOG_INFO(Loader, "NUP package {:016X}: metadata fields numbered from zero", package.title_id);
++    }
+     std::size_t pos = 0;
+     while (pos + TlvHeaderSize <= block.size()) {
+         TlvHeader header{};
+@@ -793,6 +891,7 @@ bool NupContainer::ParseMeta(PackageInfo& package) {
+         }
+         const u8* payload = block.data() + pos;
+         pos += header.size;
++        header.type = MetadataTag(header.type, {payload, header.size}, layout);
+         switch (header.type) {
+         case MetaNpdm:
+             package.npdm.assign(payload, payload + header.size);
+@@ -811,6 +910,11 @@ bool NupContainer::ParseMeta(PackageInfo& package) {
+         case MetaPublisher:
+             package.publisher = std::string(reinterpret_cast<const char*>(payload), header.size);
+             break;
++        case MetaBuildId:
++            if (layout != MetadataLayout::Standard && header.size == 32) {
++                std::memcpy(package.legacy_build_id.emplace().data(), payload, header.size);
++            }
++            break;
+         case MetaSourceDump:
+             package.source_dump = std::string(reinterpret_cast<const char*>(payload), header.size);
+             break;
+diff --git a/src/core/file_sys/nup_container.h b/src/core/file_sys/nup_container.h
+index e9c8fcf5d..b73321123 100644
+--- a/src/core/file_sys/nup_container.h
++++ b/src/core/file_sys/nup_container.h
+@@ -45,6 +45,9 @@ public:
+         Addon = 2,
+     };
+ 
++    enum class MetadataLayout { Standard, Shifted, ShiftedWithStandardControl };
++    static MetadataLayout DetectMetadataLayout(std::span<const u8> block);
++    static u16 MetadataTag(u16 stored, std::span<const u8> value, MetadataLayout layout);
+ 
+     struct PackageInfo {
+         u64 title_id{};
+@@ -59,6 +62,7 @@ public:
+ 
+         std::vector<u8> npdm;
+         std::vector<u8> nacp;
++        std::optional<std::array<u8, 32>> legacy_build_id;
+         std::string title_name;
+         std::string publisher;
+         std::string source_dump;
+@@ -66,6 +70,8 @@ public:
+         std::vector<u8> icon;
+         std::vector<std::pair<std::string, std::vector<u8>>> localized_icons;
+         std::string display_version;
++
++        std::string DisplayVersion() const;
+     };
+ 
+     struct ProgramSelection {
+diff --git a/src/core/loader/nup.cpp b/src/core/loader/nup.cpp
+index 81af7866d..5a7c0927c 100644
+--- a/src/core/loader/nup.cpp
++++ b/src/core/loader/nup.cpp
+@@ -8,7 +8,6 @@
+ 
+ #include "common/logging.h"
+ #include "common/settings.h"
+-#include "common/string_util.h"
+ #include "core/core.h"
+ #include "core/file_sys/common_funcs.h"
+ #include "core/file_sys/nup_container.h"
+@@ -102,13 +101,6 @@ std::unique_ptr<FileSys::NACP> BuildNacp(const NupContainer::PackageInfo& base,
+     return nacp;
+ }
+ 
+-std::string DecodeVersion(u32 version) {
+-    if (version == 0) {
+-        return {};
+-    }
+-    return fmt::format("{}.{}.{}", version >> 16, (version >> 8) & 0xFF, version & 0xFF);
+-}
+-
+ } // namespace
+ 
+ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
+@@ -187,11 +179,9 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
+         if (update.title_id == program.title_id && !update.nacp.empty()) {
+             raw_control = &update.nacp;
+         }
+-        display_version = update.display_version.empty() ? DecodeVersion(update.version)
+-                                                         : update.display_version;
++        display_version = update.DisplayVersion();
+     } else {
+-        display_version = program.display_version.empty() ? DecodeVersion(program.version)
+-                                                          : program.display_version;
++        display_version = program.DisplayVersion();
+     }
+     nacp_file = BuildNacp(meta, display_version, *raw_control);
+     display_publisher = std::move(meta.publisher);
